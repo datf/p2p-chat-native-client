@@ -59,6 +59,18 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
+    - name: Setup Go
+      if: matrix.language == 'go'
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: 'go.mod'
+
+    - name: Install Fyne Linux build dependencies
+      if: matrix.language == 'go'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
+
     # Add any setup steps before running the `github/codeql-action/init` action.
     # This includes steps like installing compilers or runtimes (`actions/setup-node`
     # or others). This is typically only required for manual builds.
