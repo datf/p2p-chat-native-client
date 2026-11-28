@@ -1,0 +1,447 @@
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
+	"github.com/datf/cotilla-protocol/pkg/cotillartc"
+	"github.com/datf/p2p-chat-native-client/internal/debuglog"
+	"github.com/datf/p2p-chat-native-client/internal/media"
+	"github.com/datf/p2p-chat-native-client/internal/store"
+	"github.com/pion/webrtc/v4"
+)
+
+const DefaultSignalingURL = "ws://localhost:8080/ws"
+
+type dmEntry struct {
+	PeerAddr string
+	RoomID   string
+	RoomKey  cot.RoomKey
+}
+
+// Manager orchestrates the Cotilla P2P node, overlay transport, secondary SFrame A/V calls,
+// and state updates into store.AppState.
+type Manager struct {
+	state *store.AppState
+	dbg   *debuglog.Logger
+	med   *media.Manager
+
+	mu            sync.RWMutex
+	id            *cot.Identity
+	seedHex       string
+	signalingURL  string
+	stunURLs      []string
+	cfg           cot.Config
+	roomID        string
+	roomKey       cot.RoomKey
+	isCreator     bool
+	pion          *cotillartc.PionTransport
+	transport     *loggingTransport
+	mediaTr       *cotillartc.CallMediaTransport
+	node          *cot.Node
+	roomCtx       context.Context
+	roomCancel    context.CancelFunc
+	reconnecting  bool
+	lastReconnect time.Time
+
+	dmByPeer       map[string]dmEntry
+	dmPeerByRoom   map[string]string
+	pendingInvites map[string]*cot.DirectInvite
+	attachments    map[string][]byte
+
+	callStopCh   chan struct{}
+	callStarted  time.Time
+	activeCallID string
+	activeCallDM bool
+}
+
+// NewManager creates a protocol session manager bound to state, debug logger, and media manager.
+func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager) *Manager {
+	if dbg == nil {
+		dbg = debuglog.New()
+	}
+	if med == nil {
+		med = media.NewManager(true)
+	}
+	return &Manager{
+		state:          state,
+		dbg:            dbg,
+		med:            med,
+		signalingURL:   DefaultSignalingURL,
+		cfg:            cot.DefaultConfig(),
+		dmByPeer:       make(map[string]dmEntry),
+		dmPeerByRoom:   make(map[string]string),
+		pendingInvites: make(map[string]*cot.DirectInvite),
+		attachments:    make(map[string][]byte),
+	}
+}
+
+// SetSignalingURL configures the 1:1 /ws signaling gateway URL.
+func (m *Manager) SetSignalingURL(url string) {
+	m.mu.Lock()
+	m.signalingURL = url
+	m.mu.Unlock()
+}
+
+// SignalingURL returns the configured signaling gateway URL.
+func (m *Manager) SignalingURL() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.signalingURL
+}
+
+// SetSTUNURLs configures ICE STUN servers for overlay and secondary call transports.
+func (m *Manager) SetSTUNURLs(urls []string) {
+	m.mu.Lock()
+	m.stunURLs = append([]string(nil), urls...)
+	m.mu.Unlock()
+}
+
+// SetConfig overrides the default Cotilla protocol configuration (useful for tests).
+func (m *Manager) SetConfig(cfg cot.Config) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
+// SetIdentityFromSeedHex restores a deterministic Ed25519 + X25519 identity from a hex seed.
+func (m *Manager) SetIdentityFromSeedHex(seedHex string) error {
+	seed, err := hex.DecodeString(seedHex)
+	if err != nil {
+		return fmt.Errorf("invalid hex seed: %w", err)
+	}
+	id, err := cot.NewIdentityFromSeed(seed)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.id = id
+	m.seedHex = seedHex
+	m.mu.Unlock()
+	m.state.SetIdentity(id.Address())
+	return nil
+}
+
+// GenerateIdentity creates a fresh 32-byte random seed and derives a new Cotilla identity.
+func (m *Manager) GenerateIdentity() (string, error) {
+	var seed [32]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return "", err
+	}
+	seedHex := hex.EncodeToString(seed[:])
+	if err := m.SetIdentityFromSeedHex(seedHex); err != nil {
+		return "", err
+	}
+	return seedHex, nil
+}
+
+// IdentitySeedHex returns the current hex-encoded identity seed.
+func (m *Manager) IdentitySeedHex() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.seedHex
+}
+
+// Identity returns the current cryptographic identity.
+func (m *Manager) Identity() *cot.Identity {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.id
+}
+
+// Node returns the active cotilla.Node, or nil when not in a room.
+func (m *Manager) Node() *cot.Node {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.node
+}
+
+// MediaTransport returns the active CallMediaTransport, or nil when not in a room.
+func (m *Manager) MediaTransport() *cotillartc.CallMediaTransport {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mediaTr
+}
+
+// Close tears down any active call, room, and media capture resources.
+func (m *Manager) Close() {
+	_ = m.LeaveRoom()
+}
+
+func (m *Manager) ensureIdentity() error {
+	m.mu.RLock()
+	hasID := m.id != nil
+	m.mu.RUnlock()
+	if hasID {
+		return nil
+	}
+	_, err := m.GenerateIdentity()
+	return err
+}
+
+func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.ChannelInvite, isCreator bool) error {
+	m.teardownRoomLocked()
+
+	m.mu.Lock()
+	id := m.id
+	cfg := m.cfg
+	stunURLs := append([]string(nil), m.stunURLs...)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.roomCtx = ctx
+	m.roomCancel = cancel
+	m.roomID = roomID
+	m.roomKey = roomKey
+	m.isCreator = isCreator
+	m.dmByPeer = make(map[string]dmEntry)
+	m.dmPeerByRoom = make(map[string]string)
+	m.pendingInvites = make(map[string]*cot.DirectInvite)
+	m.attachments = make(map[string][]byte)
+	m.mu.Unlock()
+
+	var node *cot.Node
+	pion := cotillartc.New(id.Address(), stunURLs, func(from string, data []byte) {
+		m.dbg.LogWirePacket(debuglog.DirIn, from, "self", data)
+		if node != nil {
+			node.HandleWire(from, data)
+		}
+	})
+	tr := &loggingTransport{inner: pion, dbg: m.dbg}
+
+	mediaTr := cotillartc.NewCallMediaTransport(id.Address(), stunURLs, func(scopeID, target, kind, payload string) error {
+		if node == nil {
+			return nil
+		}
+		return node.SendCallSignal(scopeID, target, kind, payload)
+	})
+	mediaTr.OnMediaFrame(m.handleInboundMediaFrame)
+	mediaTr.OnPeerState(func(scopeID, peerAddr string, st webrtc.PeerConnectionState) {
+		m.dbg.Log(debuglog.ProtoCall, debuglog.DirInternal, peerAddr, "self", "pc", fmt.Sprintf("call PC %s state=%s", scopeID, st.String()), "")
+	})
+	mediaTr.OnError(func(scopeID, peerAddr, op string, err error) {
+		m.dbg.Log(debuglog.ProtoCall, debuglog.DirInternal, peerAddr, "self", "error", fmt.Sprintf("call %s (%s): %v", op, scopeID, err), "")
+	})
+
+	hooks := mediaTr.AttachNode(nil, m.buildHooks())
+	node = cot.NewNode(id, roomID, roomKey, cfg, tr, hooks)
+	if invite != nil {
+		node.SetChannelInvite(invite)
+	}
+
+	pion.OnOpen(func(addr string) {
+		node.AddPeer(addr)
+		m.dbg.Log(debuglog.ProtoSystem, debuglog.DirIn, addr, "self", "dc", "overlay DataChannel opened", "")
+		if node.IsGatewayPeer(addr) {
+			node.QueryPeers()
+		} else {
+			go node.BroadcastPeerInfo()
+			go func() { _ = node.RequestCatchUp() }()
+		}
+	})
+	pion.OnClose(func(addr string) {
+		node.RemovePeer(addr)
+		m.dbg.Log(debuglog.ProtoSystem, debuglog.DirInternal, addr, "self", "dc", "overlay DataChannel closed", "")
+	})
+
+	m.mu.Lock()
+	m.pion = pion
+	m.transport = tr
+	m.mediaTr = mediaTr
+	m.node = node
+	m.mu.Unlock()
+
+	if isCreator {
+		if err := node.InitGenesisEpoch(); err != nil {
+			return fmt.Errorf("init genesis epoch: %w", err)
+		}
+	}
+	node.StartMeshSupervisor(ctx, 3*time.Second)
+
+	hash := BuildInviteHash(roomID, roomKey.String(), nil)
+	if isCreator {
+		if inv, err := node.CreateChannelInvite(cfg.InviteTTL); err == nil {
+			hash = BuildInviteHash(roomID, roomKey.String(), inv)
+		}
+	} else if invite != nil {
+		hash = BuildInviteHash(roomID, roomKey.String(), invite)
+	}
+	m.state.StartRoom(roomID, roomKey.String(), hash, isCreator, int(node.CurrentEpoch()))
+	m.state.AddRecentRoom(store.RecentRoom{
+		RoomID:   roomID,
+		Name:     store.ShortAddr(roomID),
+		Link:     hash,
+		JoinedAt: time.Now().UnixMilli(),
+	})
+
+	go func() {
+		_ = m.connectSignaling(ctx)
+	}()
+	return nil
+}
+
+func (m *Manager) teardownRoomLocked() {
+	m.stopCallTicker()
+	m.med.CloseAll()
+
+	m.mu.Lock()
+	cancel := m.roomCancel
+	node := m.node
+	mediaTr := m.mediaTr
+	pion := m.pion
+	m.roomCancel = nil
+	m.roomCtx = nil
+	m.node = nil
+	m.mediaTr = nil
+	m.pion = nil
+	m.transport = nil
+	m.activeCallID = ""
+	m.activeCallDM = false
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if node != nil {
+		_ = node.Leave()
+	}
+	if mediaTr != nil {
+		mediaTr.Close()
+	}
+	if pion != nil {
+		pion.Close()
+	}
+}
+
+func (m *Manager) buildHooks() cot.Hooks {
+	return cot.Hooks{
+		OnMessage:            m.handleRoomMessage,
+		OnAttachmentOffer:    m.handleAttachmentOffer,
+		OnAttachmentProgress: m.handleAttachmentProgress,
+		OnAttachment:         m.handleAttachmentComplete,
+		OnPeerJoined:         m.handlePeerJoined,
+		OnPeerLeft:           m.handlePeerLeft,
+		OnChannelDiscovered:  m.handleChannelDiscovered,
+		OnDirectInvite:       m.handleDirectInvite,
+		OnInviteResponse:     m.handleInviteResponse,
+		OnRelayPayload:       m.handleRelayPayload,
+		OnEpochCommit:        m.handleEpochCommit,
+		OnMemberEvicted:      m.handleMemberEvicted,
+		OnAnchorDeficit:      m.handleAnchorDeficit,
+		OnAnchorSolicit:      m.handleAnchorSolicit,
+		OnCallPresence:       m.handleCallPresence,
+		OnSFrameKeysUpdated:  m.handleSFrameKeysUpdated,
+		OnCallPeerClosed:     m.handleCallPeerClosed,
+		Log: func(msg string) {
+			m.dbg.Log(debuglog.ProtoSystem, debuglog.DirInternal, "node", "self", "log", msg, "")
+		},
+	}
+}
+
+func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {
+	if env == nil {
+		return
+	}
+	var payload cot.ChatPayload
+	text := string(plaintext)
+	if err := json.Unmarshal(plaintext, &payload); err == nil && payload.Text != "" {
+		text = payload.Text
+	}
+	selfAddr := ""
+	if id := m.Identity(); id != nil {
+		selfAddr = id.Address()
+	}
+	m.state.AppendMessage(store.MessageItem{
+		ID:          env.ID(),
+		ScopeID:     "main",
+		Kind:        store.MessageText,
+		Author:      env.AuthorPubKey,
+		ShortAuthor: store.ShortAddr(env.AuthorPubKey),
+		Text:        text,
+		Timestamp:   time.UnixMilli(env.Timestamp),
+		IsSelf:      env.AuthorPubKey == selfAddr,
+	})
+}
+
+func (m *Manager) handlePeerJoined(addr string) {
+	m.mu.RLock()
+	node := m.node
+	m.mu.RUnlock()
+	if node == nil || node.IsGatewayPeer(addr) {
+		return
+	}
+	m.state.UpsertPeer(store.PeerInfo{
+		Address:   addr,
+		ShortAddr: store.ShortAddr(addr),
+		IsDirect:  true,
+		InvitedBy: node.InvitedBy(addr),
+	})
+}
+
+func (m *Manager) handlePeerLeft(addr string) {
+	m.state.RemovePeer(addr)
+}
+
+func (m *Manager) handleChannelDiscovered(channelID, peer string) {
+	m.mu.RLock()
+	node := m.node
+	roomID := m.roomID
+	m.mu.RUnlock()
+	if node == nil || channelID != roomID || node.IsGatewayPeer(peer) {
+		return
+	}
+	m.state.UpsertPeer(store.PeerInfo{
+		Address:   peer,
+		ShortAddr: store.ShortAddr(peer),
+		IsDirect:  true,
+		InvitedBy: node.InvitedBy(peer),
+	})
+}
+
+func (m *Manager) handleEpochCommit(commit *cot.EpochCommit) {
+	if commit == nil {
+		return
+	}
+	_ = m.state.ActiveEpoch.Set(int(commit.EpochID))
+	if commit.AddedPeer != "" {
+		m.state.UpsertPeer(store.PeerInfo{
+			Address:   commit.AddedPeer,
+			ShortAddr: store.ShortAddr(commit.AddedPeer),
+			IsDirect:  true,
+			InvitedBy: m.InvitedBy(commit.AddedPeer),
+		})
+		m.state.AppendSystemMessage("main", fmt.Sprintf("Admitted %s (Epoch %d).", store.ShortAddr(commit.AddedPeer), commit.EpochID))
+	} else if commit.EvictedPeer == "" {
+		m.state.AppendSystemMessage("main", fmt.Sprintf("Room encryption key rotated to Epoch %d.", commit.EpochID))
+	}
+}
+
+func (m *Manager) handleMemberEvicted(evictedPeer, evictor, reason string, epochID int64) {
+	_ = m.state.ActiveEpoch.Set(int(epochID))
+	selfAddr := ""
+	if id := m.Identity(); id != nil {
+		selfAddr = id.Address()
+	}
+	if evictedPeer == selfAddr {
+		_ = m.state.IsEvicted.Set(true)
+		msg := fmt.Sprintf("You were removed from the group room by %s.", store.ShortAddr(evictor))
+		if reason != "" {
+			msg += " Reason: " + reason
+		}
+		m.state.AppendSystemMessage("main", msg)
+		m.state.PushToast("Removed from group room (DMs remain isolated)", true)
+		m.state.NotifyEviction()
+		return
+	}
+	m.state.RemovePeer(evictedPeer)
+	m.state.RemoveCallParticipant(evictedPeer)
+	msg := fmt.Sprintf("%s was evicted by %s (Epoch %d).", store.ShortAddr(evictedPeer), store.ShortAddr(evictor), epochID)
+	if reason != "" {
+		msg += " Reason: " + reason
+	}
+	m.state.AppendSystemMessage("main", msg)
+}

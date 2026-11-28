@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override for dry-run (e.g. v0.1.0-rc.1)'
+        required: false
+        default: 'v0.0.0-manual'
+
+permissions:
+  contents: read
+
+jobs:
+  release-desktop:
+    name: Build Desktop (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            runner: ubuntu-latest
+          - goos: linux
+            goarch: arm64
+            runner: ubuntu-24.04-arm
+          - goos: darwin
+            goarch: arm64
+            runner: macos-latest
+          - goos: darwin
+            goarch: amd64
+            runner: macos-latest
+          - goos: windows
+            goarch: amd64
+            runner: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install Fyne Linux build dependencies
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+
+      - name: Build desktop release archive
+        shell: bash
+        env:
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+        run: |
+          make release-bin \
+            VERSION="${VERSION}" \
+            TARGET_GOOS="${{ matrix.goos }}" \
+            TARGET_GOARCH="${{ matrix.goarch }}"
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/release/p2p-chat-native-client-*
+          if-no-files-found: error
+
+  release-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install Fyne CLI
+        run: go install fyne.io/tools/cmd/fyne@latest
+
+      - name: Vendor dependencies and patch anet for Android
+        run: make vendor-android
+
+      - name: Package Android APK
+        env:
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "${ANDROID_NDK_HOME}" ]; then
+            echo "ERROR: ANDROID_NDK_HOME is not set on runner"
+            exit 1
+          fi
+
+          # Strip leading 'v' and any prerelease suffix for Fyne's numeric app-version
+          app_ver="${VERSION#v}"
+          app_ver="${app_ver%%-*}"
+          if ! [[ "${app_ver}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            app_ver="0.1.0"
+          fi
+
+          fyne package -os android \
+            -app-id io.cotilla.app \
+            -name Cotilla \
+            -icon Icon.png \
+            -app-version "${app_ver}"
+
+          mkdir -p dist/release
+          out_apk="dist/release/p2p-chat-native-client-${VERSION}-android.apk"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > release.keystore
+            build_tools="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+            "${build_tools}/zipalign" -f -p 4 Cotilla.apk aligned.apk
+            "${build_tools}/apksigner" sign \
+              --ks release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASS}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${ANDROID_KEY_PASS:-${ANDROID_KEYSTORE_PASS}}" \
+              --out "${out_apk}" \
+              aligned.apk
+            rm -f release.keystore aligned.apk Cotilla.apk
+          else
+            mv Cotilla.apk "${out_apk}"
+          fi
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: dist/release/p2p-chat-native-client-*-android.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    runs-on: ubuntu-latest
+    needs: [release-desktop, release-android]
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

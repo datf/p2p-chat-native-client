@@ -1,0 +1,16 @@
+# Binaries & build outputs
+p2p-chat-native-client
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/build/
+/dist/
+/fyne-cross/
+*.apk
+*.aab
+*.keystore
+*.jks
+/vendor/

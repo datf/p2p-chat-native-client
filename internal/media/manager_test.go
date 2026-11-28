@@ -1,0 +1,72 @@
+package media
+
+import (
+	"image"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestPureGoCodecAndManagerLoops(t *testing.T) {
+	m := NewManager(true)
+	defer m.CloseAll()
+
+	// Verify AudioCodec roundtrip & speaking detection.
+	if m.ComputeSpeaking(OpusSilenceFrame) {
+		t.Fatal("expected OpusSilenceFrame to be non-speaking")
+	}
+	loud := make([]byte, 32)
+	for i := range loud {
+		loud[i] = 0x7F
+	}
+	if !m.ComputeSpeaking(loud) {
+		t.Fatal("expected non-zero frame to trigger speaking detection")
+	}
+
+	// Verify VideoCodec encode/decode roundtrip.
+	src := image.NewRGBA(image.Rect(0, 0, 32, 24))
+	enc, err := m.VideoCodec.EncodeImage(src)
+	if err != nil || len(enc) == 0 {
+		t.Fatalf("EncodeImage failed: %v", err)
+	}
+	dec, err := m.VideoCodec.DecodeVP8(enc)
+	if err != nil || dec == nil {
+		t.Fatalf("DecodeVP8 failed: %v", err)
+	}
+	if dec.Bounds().Dx() != 32 || dec.Bounds().Dy() != 24 {
+		t.Fatalf("decoded bounds = %v, want 32x24", dec.Bounds())
+	}
+
+	// Verify capture loops produce frames and stop cleanly.
+	var audioFrames, videoFrames atomic.Int32
+	if err := m.StartMic(func(opus []byte, _ bool) {
+		if len(opus) > 0 {
+			audioFrames.Add(1)
+		}
+	}); err != nil {
+		t.Fatalf("StartMic: %v", err)
+	}
+	if err := m.StartCamera(func(img image.Image, enc []byte) {
+		if img != nil && len(enc) > 0 {
+			videoFrames.Add(1)
+		}
+	}); err != nil {
+		t.Fatalf("StartCamera: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if audioFrames.Load() >= 2 && videoFrames.Load() >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.CloseAll()
+
+	if audioFrames.Load() < 2 {
+		t.Fatalf("expected >=2 audio frames, got %d", audioFrames.Load())
+	}
+	if videoFrames.Load() < 1 {
+		t.Fatalf("expected >=1 video frame, got %d", videoFrames.Load())
+	}
+}

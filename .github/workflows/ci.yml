@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # ── Stage 1: Fast Parallel Lint & Static Gates ─────────────────────────────
+  gofmt:
+    name: Lint (gofmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Verify Go formatting
+        run: make fmt-check
+
+  govet:
+    name: Lint (go vet)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install Fyne Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+
+      - name: Run go vet
+        run: make vet
+
+  yaml-lint:
+    name: Lint (YAML)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate workflow YAML
+        run: |
+          python3 -c '
+          import glob, yaml
+          for f in sorted(glob.glob(".github/**/*.yml", recursive=True) + glob.glob(".github/**/*.yaml", recursive=True)):
+              with open(f) as fp:
+                  yaml.safe_load(fp)
+              print("YAML OK:", f)
+          '
+
+  # ── Stage 2: Build & Test Suite ────────────────────────────────────────────
+  build-test:
+    name: Build, Test & Race Detector
+    runs-on: ubuntu-latest
+    needs: [gofmt, govet, yaml-lint]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install Fyne Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+
+      - name: Build native binary
+        run: make build
+
+      - name: Run unit tests
+        run: make test
+
+      - name: Run race detector suite
+        run: make race
