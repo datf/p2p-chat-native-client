@@ -59,30 +59,30 @@ jobs:
           brew install pkg-config opus libvpx dylibbundler
           pkg-config --cflags --libs opus vpx
 
-      - name: Install Windows MinGW64 opus & libvpx
+      - name: Install Windows UCRT64 opus & libvpx
         id: msys2
         if: matrix.goos == 'windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-opus
-            mingw-w64-x86_64-libvpx
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-libvpx
             zip
 
-      - name: Configure Windows MinGW64 pkg-config path
+      - name: Configure Windows UCRT64 pkg-config path
         if: matrix.goos == 'windows'
         shell: pwsh
         run: |
           $msys = "${{ steps.msys2.outputs.msys2-location }}"
-          $mingwBin = Join-Path $msys "mingw64\bin"
-          $pkgCfg = Join-Path $msys "mingw64\lib\pkgconfig"
-          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+          $ucrtBin = Join-Path $msys "ucrt64\bin"
+          $pkgCfg = Join-Path $msys "ucrt64\lib\pkgconfig"
+          Add-Content -Path $env:GITHUB_PATH -Value $ucrtBin
           Add-Content -Path $env:GITHUB_ENV -Value "PKG_CONFIG_PATH=$pkgCfg"
-          & (Join-Path $mingwBin "pkg-config.exe") --cflags --libs opus vpx
+          & (Join-Path $ucrtBin "pkg-config.exe") --cflags --libs opus vpx
 
       - name: Install Fyne CLI
         shell: bash
