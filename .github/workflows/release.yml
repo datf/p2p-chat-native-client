@@ -28,8 +28,11 @@ jobs:
             goarch: arm64
             runner: ubuntu-24.04-arm
           - goos: darwin
-            goarch: universal
+            goarch: arm64
             runner: macos-latest
+          - goos: darwin
+            goarch: amd64
+            runner: macos-15-intel
           - goos: windows
             goarch: amd64
             runner: windows-latest
@@ -47,6 +50,39 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev pkg-config libopus-dev libvpx-dev xz-utils
+
+      - name: Install macOS Homebrew opus, libvpx & dylibbundler
+        if: matrix.goos == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install pkg-config opus libvpx dylibbundler
+          pkg-config --cflags --libs opus vpx
+
+      - name: Install Windows MinGW64 opus & libvpx
+        id: msys2
+        if: matrix.goos == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-opus
+            mingw-w64-x86_64-libvpx
+            zip
+
+      - name: Configure Windows MinGW64 pkg-config path
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          $msys = "${{ steps.msys2.outputs.msys2-location }}"
+          $mingwBin = Join-Path $msys "mingw64\bin"
+          $pkgCfg = Join-Path $msys "mingw64\lib\pkgconfig"
+          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+          Add-Content -Path $env:GITHUB_ENV -Value "PKG_CONFIG_PATH=$pkgCfg"
+          & (Join-Path $mingwBin "pkg-config.exe") --cflags --libs opus vpx
 
       - name: Install Fyne CLI
         shell: bash

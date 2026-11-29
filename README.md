@@ -14,8 +14,8 @@ Native cross-platform desktop and mobile client for the **Cotilla** ephemeral, z
 Application metadata (`net.datf.cotilla`, name, icon, version, and Linux desktop entry) is defined in `FyneApp.toml`. GitHub Releases build native Fyne packages via `fyne package -release`:
 
 - **Linux (`amd64`, `arm64`)**: `.tar.xz` bundle with `usr/local/bin/Cotilla`, `net.datf.cotilla.desktop`, icon, and `Makefile` (`make user-install` or `sudo make install`).
-- **macOS (`universal`)**: Single Universal `Cotilla.app` (`arm64` + `x86_64`) archived in `.zip`.
-- **Windows (`amd64`)**: `Cotilla.exe` with embedded icon and GUI subsystem in `.zip`.
+- **macOS (`arm64`, `amd64`)**: Per-architecture `Cotilla.app` bundles with embedded `libopus`/`libvpx` frameworks archived in `.zip`.
+- **Windows (`amd64`)**: `Cotilla.exe` with embedded icon, GUI subsystem, and runtime DLLs in `.zip`.
 - **Android**: Universal `Cotilla.apk` (`net.datf.cotilla`).
 
 To package locally for your host OS:

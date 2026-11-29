@@ -83,12 +83,21 @@ release-package:
 		CGO_ENABLED=1 GOOS=linux GOARCH="$$arch" $(FYNE) package -os linux -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
 		mv Cotilla.tar.xz "$(RELEASE_DIST)/p2p-chat-native-client-$(VERSION)-linux-$$arch.tar.xz"; \
 	elif [ "$$os" = "darwin" ]; then \
-		rm -rf Cotilla.app; \
-		CGO_ENABLED=1 $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
-		exec_name="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Cotilla.app/Contents/Info.plist)"; \
-		lipo -info "Cotilla.app/Contents/MacOS/$$exec_name"; \
+		stage="$(RELEASE_DIST)/stage-darwin-$$arch"; \
+		rm -rf Cotilla.app "$$stage"; \
+		mkdir -p "$$stage"; \
+		CGO_ENABLED=1 $(FYNE) build -os "darwin/$$arch" -release -o "$$stage/Cotilla"; \
+		$(FYNE) package -os darwin -release -exe "$$stage/Cotilla" -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
+		if command -v dylibbundler >/dev/null 2>&1; then \
+			dylibbundler -od -b \
+				-x "Cotilla.app/Contents/MacOS/Cotilla" \
+				-d "Cotilla.app/Contents/Frameworks" \
+				-p "@executable_path/../Frameworks/"; \
+		fi; \
+		otool -L "Cotilla.app/Contents/MacOS/Cotilla"; \
+		codesign --force --deep --sign - Cotilla.app; \
 		ditto -c -k --sequesterRsrc --keepParent Cotilla.app "$(RELEASE_DIST)/p2p-chat-native-client-$(VERSION)-darwin-$$arch.zip"; \
-		rm -rf Cotilla.app; \
+		rm -rf Cotilla.app "$$stage"; \
 	elif [ "$$os" = "windows" ]; then \
 		base="p2p-chat-native-client-$(VERSION)-windows-$$arch"; \
 		stage="$(RELEASE_DIST)/stage-windows-$$arch/$$base"; \
@@ -97,6 +106,12 @@ release-package:
 		mkdir -p "$$stage"; \
 		mv Cotilla.exe "$$stage/Cotilla.exe"; \
 		cp README.md "$$stage/"; \
+		mingw_bin="$$(dirname "$$(command -v pkg-config 2>/dev/null || true)")"; \
+		if [ -n "$$mingw_bin" ] && [ -d "$$mingw_bin" ]; then \
+			for dll in "$$mingw_bin"/libopus-*.dll "$$mingw_bin"/libvpx-*.dll "$$mingw_bin"/libgcc_s_seh-1.dll "$$mingw_bin"/libstdc++-6.dll "$$mingw_bin"/libwinpthread-1.dll; do \
+				[ -f "$$dll" ] && cp "$$dll" "$$stage/"; \
+			done; \
+		fi; \
 		if command -v zip >/dev/null 2>&1; then \
 			(cd "$(RELEASE_DIST)/stage-windows-$$arch" && zip -q -r "../$$base.zip" "$$base"); \
 		elif command -v 7z >/dev/null 2>&1; then \
