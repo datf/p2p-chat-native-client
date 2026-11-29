@@ -53,24 +53,11 @@ release-package:
 		rm -f Cotilla.tar.xz; \
 		CGO_ENABLED=1 GOOS=linux GOARCH="$$arch" $(FYNE) package -os linux -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
 		mv Cotilla.tar.xz "$(RELEASE_DIST)/p2p-chat-native-client-$(VERSION)-linux-$$arch.tar.xz"; \
-	elif [ "$$os" = "darwin" ] && [ "$$arch" = "universal" ]; then \
-		rm -rf Cotilla.app "$(RELEASE_DIST)/stage-darwin"; \
-		mkdir -p "$(RELEASE_DIST)/stage-darwin"; \
-		CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
-		exec_name="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Cotilla.app/Contents/Info.plist)"; \
-		cp "Cotilla.app/Contents/MacOS/$$exec_name" "$(RELEASE_DIST)/stage-darwin/bin-arm64"; \
-		rm -rf Cotilla.app; \
-		CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
-		cp "Cotilla.app/Contents/MacOS/$$exec_name" "$(RELEASE_DIST)/stage-darwin/bin-amd64"; \
-		lipo -create "$(RELEASE_DIST)/stage-darwin/bin-arm64" "$(RELEASE_DIST)/stage-darwin/bin-amd64" -output "Cotilla.app/Contents/MacOS/$$exec_name"; \
-		chmod +x "Cotilla.app/Contents/MacOS/$$exec_name"; \
-		lipo -info "Cotilla.app/Contents/MacOS/$$exec_name"; \
-		codesign --force --deep --sign - Cotilla.app; \
-		ditto -c -k --sequesterRsrc --keepParent Cotilla.app "$(RELEASE_DIST)/p2p-chat-native-client-$(VERSION)-darwin-universal.zip"; \
-		rm -rf Cotilla.app "$(RELEASE_DIST)/stage-darwin"; \
 	elif [ "$$os" = "darwin" ]; then \
 		rm -rf Cotilla.app; \
-		CGO_ENABLED=1 GOOS=darwin GOARCH="$$arch" $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
+		CGO_ENABLED=1 $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
+		exec_name="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Cotilla.app/Contents/Info.plist)"; \
+		lipo -info "Cotilla.app/Contents/MacOS/$$exec_name"; \
 		ditto -c -k --sequesterRsrc --keepParent Cotilla.app "$(RELEASE_DIST)/p2p-chat-native-client-$(VERSION)-darwin-$$arch.zip"; \
 		rm -rf Cotilla.app; \
 	elif [ "$$os" = "windows" ]; then \
