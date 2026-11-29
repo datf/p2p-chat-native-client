@@ -46,7 +46,7 @@ jobs:
         if: matrix.goos == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev xz-utils
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev pkg-config libopus-dev libvpx-dev xz-utils
 
       - name: Install Fyne CLI
         shell: bash
