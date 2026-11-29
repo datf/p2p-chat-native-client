@@ -47,7 +47,13 @@ release-bin:
 	CGO_ENABLED=1 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$$ldflags" -o "$$stage/p2p-chat-native-client$$ext" .; \
 	cp README.md "$$stage/"; \
 	if [ "$$os" = "windows" ]; then \
-		(cd "$(RELEASE_DIST)/stage-$$os-$$arch" && zip -qr "../../$$base.zip" "$$base"); \
+		if command -v zip >/dev/null 2>&1; then \
+			(cd "$(RELEASE_DIST)/stage-$$os-$$arch" && zip -q -r "../$$base.zip" "$$base"); \
+		elif command -v 7z >/dev/null 2>&1; then \
+			(cd "$(RELEASE_DIST)/stage-$$os-$$arch" && 7z a -tzip -bso0 -bsp0 "../$$base.zip" "$$base"); \
+		else \
+			powershell.exe -NoProfile -Command "Compress-Archive -Path '$(RELEASE_DIST)/stage-$$os-$$arch/$$base' -DestinationPath '$(RELEASE_DIST)/$$base.zip' -Force"; \
+		fi; \
 	else \
 		tar -C "$(RELEASE_DIST)/stage-$$os-$$arch" -czf "$(RELEASE_DIST)/$$base.tar.gz" "$$base"; \
 	fi; \
