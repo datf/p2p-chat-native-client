@@ -60,7 +60,7 @@ release-package:
 		exec_name="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' Cotilla.app/Contents/Info.plist)"; \
 		cp "Cotilla.app/Contents/MacOS/$$exec_name" "$(RELEASE_DIST)/stage-darwin/bin-arm64"; \
 		rm -rf Cotilla.app; \
-		CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
+		CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 $(FYNE) package -os darwin -release -app-version "$$app_ver" -app-build "$(APP_BUILD)"; \
 		cp "Cotilla.app/Contents/MacOS/$$exec_name" "$(RELEASE_DIST)/stage-darwin/bin-amd64"; \
 		lipo -create "$(RELEASE_DIST)/stage-darwin/bin-arm64" "$(RELEASE_DIST)/stage-darwin/bin-amd64" -output "Cotilla.app/Contents/MacOS/$$exec_name"; \
 		chmod +x "Cotilla.app/Contents/MacOS/$$exec_name"; \
