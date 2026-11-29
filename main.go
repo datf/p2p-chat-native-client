@@ -8,6 +8,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"github.com/datf/p2p-chat-native-client/internal/control"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/session"
@@ -19,6 +20,8 @@ func main() {
 	signalingURL := flag.String("signaling", session.DefaultSignalingURL, "Signaling server 1:1 /ws URL")
 	debugMode := flag.Bool("debug", false, "Open the live Cotilla protocol inspector window")
 	pprofAddr := flag.String("pprof", "", "Optional pprof listen address (e.g. 127.0.0.1:6060)")
+	controlAddr := flag.String("control", "", "Optional HTTP control API listen address (e.g. 127.0.0.1:18090)")
+	clientName := flag.String("name", "fyne-desktop", "Client name reported by the control API")
 	flag.Parse()
 
 	if *pprofAddr != "" {
@@ -42,7 +45,17 @@ func main() {
 		mgr.SetSignalingURL(*signalingURL)
 	}
 
-	_ = ui.NewAppShell(a, win, state, mgr, med)
+	shell := ui.NewAppShell(a, win, state, mgr, med)
+
+	if *controlAddr != "" {
+		ctrl := control.NewServer(*clientName, "desktop", state, mgr, dbg, shell)
+		go func() {
+			log.Printf("control API listening on http://%s", *controlAddr)
+			if err := http.ListenAndServe(*controlAddr, ctrl.Handler()); err != nil {
+				log.Printf("control API server error: %v", err)
+			}
+		}()
+	}
 
 	if *debugMode {
 		dbgWin := ui.NewDebugWindow(a, dbg)

@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime"
 	"path/filepath"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -38,11 +39,59 @@ type AppShell struct {
 	ChatFeed   *ChatFeedView
 	MediaStage *MediaStageView
 
-	rootStack    *fyne.Container
-	workspaceBox *fyne.Container
-	mainArea     *fyne.Container
-	darkMode     bool
-	lastToastID  int64
+	uiMu                 sync.Mutex
+	rootStack            *fyne.Container
+	workspaceBox         *fyne.Container
+	mainArea             *fyne.Container
+	darkMode             bool
+	lastToastID          int64
+	suppressModalDialogs bool
+}
+
+// UISnapshot captures observable Fyne widget state for headless E2E assertions.
+type UISnapshot struct {
+	WelcomeVisible     bool   `json:"welcome_visible"`
+	WorkspaceVisible   bool   `json:"workspace_visible"`
+	EvictBannerVisible bool   `json:"evict_banner_visible"`
+	EpochBadge         string `json:"epoch_badge"`
+	PeerBadge          string `json:"peer_badge"`
+	ActiveSessionTitle string `json:"active_session_title"`
+}
+
+// SetSuppressModalDialogs disables blocking confirmation popups (used in headless HTTP-controlled mode).
+func (s *AppShell) SetSuppressModalDialogs(suppress bool) {
+	s.suppressModalDialogs = suppress
+}
+
+// UISnapshot returns a consistent snapshot of the live Fyne UI widgets.
+func (s *AppShell) UISnapshot() UISnapshot {
+	title, _ := s.State.ActiveSessionTitle.Get()
+	snap := UISnapshot{ActiveSessionTitle: title}
+	done := make(chan struct{})
+	fyne.Do(func() {
+		s.uiMu.Lock()
+		defer s.uiMu.Unlock()
+		if s.Welcome != nil && s.Welcome.Root != nil {
+			snap.WelcomeVisible = s.Welcome.Root.Visible()
+		}
+		if s.workspaceBox != nil {
+			snap.WorkspaceVisible = s.workspaceBox.Visible()
+		}
+		if s.ChatFeed != nil {
+			if s.ChatFeed.EvictBanner != nil {
+				snap.EvictBannerVisible = s.ChatFeed.EvictBanner.Visible()
+			}
+			if s.ChatFeed.EpochBadge != nil {
+				snap.EpochBadge = s.ChatFeed.EpochBadge.Text
+			}
+			if s.ChatFeed.PeerBadge != nil {
+				snap.PeerBadge = s.ChatFeed.PeerBadge.Text
+			}
+		}
+		close(done)
+	})
+	<-done
+	return snap
 }
 
 // NewAppShell initializes preferences, identity, views, and reactive state listeners.
@@ -260,7 +309,11 @@ func (s *AppShell) bindState() {
 	s.State.ScreenEnabled.AddListener(refreshCall)
 
 	s.State.Subscribe(func(topic store.ChangeTopic) {
-		fyne.Do(func() { s.handleTopic(topic) })
+		fyne.Do(func() {
+			s.uiMu.Lock()
+			defer s.uiMu.Unlock()
+			s.handleTopic(topic)
+		})
 	})
 }
 
@@ -279,6 +332,9 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 		s.Welcome.RefreshRecent(s.State.RecentRoomsSnapshot())
 		s.saveRecentRooms()
 	case store.TopicDMInvite:
+		if s.suppressModalDialogs {
+			return
+		}
 		if inv := s.State.PendingDMInviteSnapshot(); inv != nil && inv.Invite != nil {
 			invID := inv.Invite.InviteID
 			ShowDMInviteDialog(s.Win, *inv, func(accept bool) {
@@ -286,6 +342,9 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 			})
 		}
 	case store.TopicEviction:
+		if s.suppressModalDialogs {
+			return
+		}
 		ShowEvictionNoticeDialog(s.Win, func() { _ = s.Manager.LeaveRoom() })
 	case store.TopicToast:
 		if t := s.State.LastToast(); t != nil && t.ID > s.lastToastID {

@@ -13,48 +13,82 @@ import (
 
 // StartDM initiates a Noise_IK encrypted 1:1 Direct Message invite to peerAddr.
 func (m *Manager) StartDM(peerAddr string) error {
+	_, _, err := m.StartDMWithDetails(peerAddr)
+	return err
+}
+
+// StartDMWithDetails initiates a 1:1 DM invite and returns the wire invite and decrypted payload.
+func (m *Manager) StartDMWithDetails(peerAddr string) (*cot.DirectInvite, *cot.InvitePayload, error) {
 	m.mu.RLock()
 	node := m.node
 	m.mu.RUnlock()
 	if node == nil {
-		return errors.New("not connected to a room")
+		return nil, nil, errors.New("not connected to a room")
 	}
-	_, payload, err := node.SendDirectInvite(peerAddr, "dm", "Direct Message")
+	inv, payload, err := node.SendDirectInvite(peerAddr, "dm", "Direct Message")
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := m.registerDM(peerAddr, payload.RoomID, payload.RoomKey); err != nil {
-		return err
+		return nil, nil, err
 	}
 	m.state.SelectSession(peerAddr)
 	m.state.PushToast("DM invitation sent to "+store.ShortAddr(peerAddr), false)
-	return nil
+	return inv, payload, nil
 }
 
 // RespondDM accepts or declines a pending 1:1 DM invite by inviteID.
 func (m *Manager) RespondDM(inviteID string, accept bool) error {
 	m.mu.Lock()
-	inv := m.pendingInvites[inviteID]
+	entry, ok := m.pendingInvites[inviteID]
 	delete(m.pendingInvites, inviteID)
 	node := m.node
 	m.mu.Unlock()
 
-	pending := m.state.PendingDMInviteSnapshot()
-	m.state.SetPendingDMInvite(nil)
+	if pending := m.state.PendingDMInviteSnapshot(); pending != nil && pending.Invite != nil && pending.Invite.InviteID == inviteID {
+		m.state.SetPendingDMInvite(nil)
+	}
 
-	if inv == nil || node == nil {
+	if !ok || entry.Invite == nil || node == nil {
 		return errors.New("pending DM invite not found")
 	}
-	if err := node.RespondDirectInvite(inv, accept); err != nil {
+	if err := node.RespondDirectInvite(entry.Invite, accept); err != nil {
 		return err
 	}
-	if accept && pending != nil && pending.Payload != nil {
-		if err := m.registerDM(inv.FromSignPub, pending.Payload.RoomID, pending.Payload.RoomKey); err != nil {
+	if accept && entry.Payload != nil {
+		if err := m.registerDM(entry.Invite.FromSignPub, entry.Payload.RoomID, entry.Payload.RoomKey); err != nil {
 			return err
 		}
-		m.state.SelectSession(inv.FromSignPub)
+		m.state.SelectSession(entry.Invite.FromSignPub)
 	}
 	return nil
+}
+
+// ReceivedInvites returns all direct DM invites received during the current room session.
+func (m *Manager) ReceivedInvites() []store.PendingDMInvite {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]store.PendingDMInvite, len(m.receivedInvites))
+	copy(out, m.receivedInvites)
+	return out
+}
+
+// DMRoomID returns the isolated DM room ID for peerAddr, or empty string if none.
+func (m *Manager) DMRoomID(peerAddr string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.dmByPeer[peerAddr].RoomID
+}
+
+// DMSessions returns a map of peerAddr -> dmRoomID for all active 1:1 DM sessions.
+func (m *Manager) DMSessions() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]string, len(m.dmByPeer))
+	for peer, entry := range m.dmByPeer {
+		out[peer] = entry.RoomID
+	}
+	return out
 }
 
 // SendDMMessage encrypts and sends a 1:1 DM envelope over the isolated DM scope.
@@ -139,16 +173,18 @@ func (m *Manager) handleDirectInvite(inv *cot.DirectInvite, payload *cot.InviteP
 	if inv == nil || payload == nil {
 		return
 	}
-	m.mu.Lock()
-	m.pendingInvites[inv.InviteID] = inv
-	m.mu.Unlock()
-
-	m.state.SetPendingDMInvite(&store.PendingDMInvite{
+	rec := store.PendingDMInvite{
 		From:    inv.FromSignPub,
 		Title:   payload.Title,
 		Invite:  inv,
 		Payload: payload,
-	})
+	}
+	m.mu.Lock()
+	m.pendingInvites[inv.InviteID] = pendingInviteEntry{Invite: inv, Payload: payload}
+	m.receivedInvites = append(m.receivedInvites, rec)
+	m.mu.Unlock()
+
+	m.state.SetPendingDMInvite(&rec)
 }
 
 func (m *Manager) handleInviteResponse(res *cot.InviteResponse) {

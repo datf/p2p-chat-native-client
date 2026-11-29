@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -16,6 +17,11 @@ import (
 // For group calls pass scopeID="" or the group roomID with isDM=false.
 // For 1:1 DM calls pass the DM peer address or DM roomID with isDM=true.
 func (m *Manager) JoinCall(scopeOrPeer string, isDM bool, opts cot.CallOptions) error {
+	return m.JoinCallWithOptions(scopeOrPeer, isDM, opts, true)
+}
+
+// JoinCallWithOptions activates a scoped secondary WebRTC A/V call with optional local capture.
+func (m *Manager) JoinCallWithOptions(scopeOrPeer string, isDM bool, opts cot.CallOptions, autoCapture bool) error {
 	m.mu.RLock()
 	node := m.node
 	mediaTr := m.mediaTr
@@ -75,7 +81,9 @@ func (m *Manager) JoinCall(scopeOrPeer string, isDM bool, opts cot.CallOptions) 
 	}
 
 	mediaTr.InitiateCallPeers(scopeID, node.ActiveCallPeers(scopeID))
-	m.syncLocalCapture(scopeID, opts)
+	if autoCapture {
+		m.syncLocalCapture(scopeID, opts)
+	}
 	m.startCallTicker()
 	return nil
 }
@@ -256,9 +264,26 @@ func (m *Manager) handleCallPeerClosed(scopeID, peerAddr string) {
 }
 
 func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte) {
-	m.mu.RLock()
+	rec := store.ReceivedCallFrame{
+		ScopeID:    scopeID,
+		From:       fromPeer,
+		MediaKind:  mediaKind,
+		KID:        kid,
+		PayloadB64: base64.StdEncoding.EncodeToString(plaintext),
+		Size:       len(plaintext),
+		Timestamp:  time.Now().UnixMilli(),
+	}
+	m.mu.Lock()
+	if m.callFrames == nil {
+		m.callFrames = make(map[string][]store.ReceivedCallFrame)
+	}
+	buf := append(m.callFrames[scopeID], rec)
+	if len(buf) > maxBufferedCallFrames {
+		buf = buf[len(buf)-maxBufferedCallFrames:]
+	}
+	m.callFrames[scopeID] = buf
 	activeScope := m.activeCallID
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	if activeScope != scopeID {
 		return
 	}
@@ -311,15 +336,49 @@ func (m *Manager) stopCallTicker() {
 
 // WriteTestAudioFrame writes an explicit Opus frame to the active call scope (useful in tests).
 func (m *Manager) WriteTestAudioFrame(frame []byte) error {
+	return m.WriteTestFrameForScope("", cotillartc.MediaKindAudio, frame)
+}
+
+// WriteTestVideoFrame writes an explicit VP8 frame to the active call scope (useful in tests).
+func (m *Manager) WriteTestVideoFrame(frame []byte) error {
+	return m.WriteTestFrameForScope("", cotillartc.MediaKindVideo, frame)
+}
+
+// WriteTestFrameForScope writes an explicit SFrame-encrypted media frame to scopeID (or activeCallID if empty).
+func (m *Manager) WriteTestFrameForScope(scopeID, kind string, frame []byte) error {
 	m.mu.RLock()
-	scopeID := m.activeCallID
+	if scopeID == "" {
+		scopeID = m.activeCallID
+	}
 	mediaTr := m.mediaTr
 	m.mu.RUnlock()
 	if scopeID == "" || mediaTr == nil {
 		return errors.New("not in an active call")
 	}
+	if kind == cotillartc.MediaKindVideo {
+		return mediaTr.WriteVideoFrame(scopeID, frame, 33*time.Millisecond)
+	}
 	if len(frame) == 0 {
 		frame = media.OpusSilenceFrame
 	}
 	return mediaTr.WriteAudioFrame(scopeID, frame, 20*time.Millisecond)
+}
+
+// LeaveCallScope leaves a specific call scope (group or DM) without touching unrelated scopes.
+func (m *Manager) LeaveCallScope(scopeID string) error {
+	m.mu.RLock()
+	activeID := m.activeCallID
+	node := m.node
+	mediaTr := m.mediaTr
+	m.mu.RUnlock()
+	if scopeID == "" || scopeID == activeID {
+		return m.LeaveCall()
+	}
+	if node != nil {
+		_ = node.LeaveCall(scopeID)
+	}
+	if mediaTr != nil {
+		mediaTr.CloseScope(scopeID)
+	}
+	return nil
 }

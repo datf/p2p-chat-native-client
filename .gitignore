@@ -1,5 +1,6 @@
 # Binaries & build outputs
 p2p-chat-native-client
+p2p-chat-native-client-headless
 *.exe
 *.dll
 *.so

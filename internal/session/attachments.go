@@ -1,6 +1,8 @@
 package session
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -36,6 +38,7 @@ func (m *Manager) ShareAttachment(name, mime string, data []byte) (*cot.Attachme
 		IsSelf:         true,
 		FileID:         meta.FileID,
 		FileName:       meta.Name,
+		FileHash:       meta.Hash,
 		FileSize:       meta.Size,
 		FileMIME:       meta.MIME,
 		IsOffer:        false,
@@ -103,6 +106,7 @@ func (m *Manager) handleAttachmentOffer(meta *cot.AttachmentMeta) {
 		IsSelf:        meta.AuthorPubKey == selfAddr,
 		FileID:        meta.FileID,
 		FileName:      meta.Name,
+		FileHash:      meta.Hash,
 		FileSize:      meta.Size,
 		FileMIME:      meta.MIME,
 		IsOffer:       true,
@@ -135,12 +139,17 @@ func (m *Manager) handleAttachmentComplete(meta *cot.AttachmentMeta, data []byte
 	m.attachments[meta.FileID] = cp
 	m.mu.Unlock()
 
+	h := sha256.Sum256(cp)
+	hashHex := hex.EncodeToString(h[:])
+	verified := meta.Hash == "" || hashHex == meta.Hash
+
 	m.state.UpdateAttachment(meta.FileID, func(item *store.MessageItem) {
 		item.ReceivedChunks = item.TotalChunks
 		item.Progress = 1.0
 		item.IsOffer = false
 		item.IsDownloading = false
-		item.Verified = true
+		item.FileHash = hashHex
+		item.Verified = verified
 		item.Data = cp
 	})
 	m.state.PushToast("Downloaded "+meta.Name, false)

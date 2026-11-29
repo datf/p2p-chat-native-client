@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
@@ -13,8 +14,10 @@ import (
 // loggingTransport wraps PionTransport while preserving all optional interfaces
 // type-asserted by cotilla.Node (WebRTCTransport and HasActiveOrPending).
 type loggingTransport struct {
-	inner *cotillartc.PionTransport
-	dbg   *debuglog.Logger
+	mu      sync.RWMutex
+	inner   *cotillartc.PionTransport
+	dbg     *debuglog.Logger
+	blocked map[string]bool
 }
 
 var (
@@ -22,42 +25,131 @@ var (
 	_ cot.WebRTCTransport = (*loggingTransport)(nil)
 )
 
+func (t *loggingTransport) setInner(p *cotillartc.PionTransport) {
+	t.mu.Lock()
+	t.inner = p
+	t.mu.Unlock()
+}
+
+func (t *loggingTransport) getInner() *cotillartc.PionTransport {
+	t.mu.RLock()
+	p := t.inner
+	t.mu.RUnlock()
+	return p
+}
+
+func (t *loggingTransport) Block(peer string) {
+	t.mu.Lock()
+	if t.blocked == nil {
+		t.blocked = make(map[string]bool)
+	}
+	t.blocked[peer] = true
+	t.mu.Unlock()
+}
+
+func (t *loggingTransport) Unblock(peer string) {
+	t.mu.Lock()
+	delete(t.blocked, peer)
+	t.mu.Unlock()
+}
+
+func (t *loggingTransport) isBlocked(peer string) bool {
+	t.mu.RLock()
+	b := t.blocked[peer]
+	t.mu.RUnlock()
+	return b
+}
+
 func (t *loggingTransport) Send(addr string, data []byte) error {
+	if t.isBlocked(addr) {
+		return fmt.Errorf("transport: direct connection to %s is blocked", addr)
+	}
+	inner := t.getInner()
+	if inner == nil {
+		return fmt.Errorf("transport: disconnected")
+	}
 	if t.dbg != nil {
 		t.dbg.LogWirePacket(debuglog.DirOut, "self", addr, data)
 	}
-	return t.inner.Send(addr, data)
+	return inner.Send(addr, data)
 }
 
 func (t *loggingTransport) Broadcast(data []byte) {
+	inner := t.getInner()
+	if inner == nil {
+		return
+	}
 	if t.dbg != nil {
 		t.dbg.LogWirePacket(debuglog.DirOut, "self", "broadcast", data)
 	}
-	t.inner.Broadcast(data)
+	t.mu.RLock()
+	hasBlocked := len(t.blocked) > 0
+	t.mu.RUnlock()
+	if !hasBlocked {
+		inner.Broadcast(data)
+		return
+	}
+	for _, p := range t.Peers() {
+		_ = t.Send(p, data)
+	}
 }
 
 func (t *loggingTransport) Peers() []string {
-	return t.inner.Peers()
+	inner := t.getInner()
+	if inner == nil {
+		return nil
+	}
+	all := inner.Peers()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if len(t.blocked) == 0 {
+		return all
+	}
+	out := make([]string, 0, len(all))
+	for _, p := range all {
+		if !t.blocked[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (t *loggingTransport) ClosePeer(addr string) {
-	t.inner.ClosePeer(addr)
+	if inner := t.getInner(); inner != nil {
+		inner.ClosePeer(addr)
+	}
 }
 
 func (t *loggingTransport) CreateOffer(peerAddr string) (string, error) {
-	return t.inner.CreateOffer(peerAddr)
+	inner := t.getInner()
+	if inner == nil {
+		return "", fmt.Errorf("transport: disconnected")
+	}
+	return inner.CreateOffer(peerAddr)
 }
 
 func (t *loggingTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
-	return t.inner.AcceptOffer(peerAddr, offerSDP)
+	inner := t.getInner()
+	if inner == nil {
+		return "", fmt.Errorf("transport: disconnected")
+	}
+	return inner.AcceptOffer(peerAddr, offerSDP)
 }
 
 func (t *loggingTransport) AcceptAnswer(peerAddr, answerSDP string) error {
-	return t.inner.AcceptAnswer(peerAddr, answerSDP)
+	inner := t.getInner()
+	if inner == nil {
+		return fmt.Errorf("transport: disconnected")
+	}
+	return inner.AcceptAnswer(peerAddr, answerSDP)
 }
 
 func (t *loggingTransport) HasActiveOrPending(addr string) bool {
-	return t.inner.HasActiveOrPending(addr)
+	inner := t.getInner()
+	if inner == nil {
+		return false
+	}
+	return inner.HasActiveOrPending(addr)
 }
 
 func (m *Manager) hasGatewayConn() bool {
@@ -109,7 +201,7 @@ func (m *Manager) connectSignaling(ctx context.Context) error {
 
 func (m *Manager) requestGatewayReconnect() {
 	m.mu.Lock()
-	if m.reconnecting || m.roomCtx == nil || m.roomCtx.Err() != nil {
+	if m.reconnecting || m.disconnected || m.roomCtx == nil || m.roomCtx.Err() != nil {
 		m.mu.Unlock()
 		return
 	}

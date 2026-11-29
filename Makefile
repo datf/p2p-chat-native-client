@@ -4,12 +4,15 @@ TARGET_GOOS ?= $(shell $(GO) env GOOS)
 TARGET_GOARCH ?= $(shell $(GO) env GOARCH)
 RELEASE_DIST := dist/release
 
-.PHONY: all build test test-short race vet fmt-check vendor-android release-bin clean
+.PHONY: all build build-headless test test-short race vet fmt-check vendor-android release-bin clean
 
-all: build test-short
+all: build build-headless test-short
 
 build:
 	CGO_ENABLED=1 $(GO) build -trimpath -o p2p-chat-native-client .
+
+build-headless:
+	CGO_ENABLED=0 $(GO) build -trimpath -o p2p-chat-native-client-headless ./cmd/headless
 
 test:
 	$(GO) test -count=1 ./...
@@ -18,7 +21,7 @@ test-short:
 	$(GO) test -short -count=1 ./...
 
 race:
-	$(GO) test -race -short -count=1 ./internal/session ./internal/store ./internal/debuglog ./internal/media
+	$(GO) test -race -short -count=1 ./internal/session ./internal/store ./internal/debuglog ./internal/media ./internal/control
 
 vet:
 	$(GO) vet ./...
@@ -60,5 +63,5 @@ release-bin:
 	rm -rf "$(RELEASE_DIST)/stage-$$os-$$arch"
 
 clean:
-	rm -f p2p-chat-native-client *.test
+	rm -f p2p-chat-native-client p2p-chat-native-client-headless *.test
 	rm -rf build/ dist/ fyne-cross/ vendor/

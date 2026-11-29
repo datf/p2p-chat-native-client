@@ -66,6 +66,7 @@ type MessageItem struct {
 	IsSelf         bool
 	FileID         string
 	FileName       string
+	FileHash       string
 	FileSize       int64
 	FileMIME       string
 	IsOffer        bool
@@ -87,6 +88,17 @@ type CallParticipant struct {
 	IsScreen   bool
 	IsSpeaking bool
 	Frame      image.Image
+}
+
+// ReceivedCallFrame captures a decrypted SFrame media frame for test/telemetry inspection.
+type ReceivedCallFrame struct {
+	ScopeID    string `json:"scope_id"`
+	From       string `json:"from"`
+	MediaKind  string `json:"media_kind"`
+	KID        uint64 `json:"kid"`
+	PayloadB64 string `json:"payload_b64"`
+	Size       int    `json:"size"`
+	Timestamp  int64  `json:"timestamp"`
 }
 
 // RecentRoom stores a rejoinable room link in app preferences.

@@ -25,6 +25,13 @@ type dmEntry struct {
 	RoomKey  cot.RoomKey
 }
 
+type pendingInviteEntry struct {
+	Invite  *cot.DirectInvite
+	Payload *cot.InvitePayload
+}
+
+const maxBufferedCallFrames = 64
+
 // Manager orchestrates the Cotilla P2P node, overlay transport, secondary SFrame A/V calls,
 // and state updates into store.AppState.
 type Manager struct {
@@ -40,7 +47,9 @@ type Manager struct {
 	cfg           cot.Config
 	roomID        string
 	roomKey       cot.RoomKey
+	channelInvite *cot.ChannelInvite
 	isCreator     bool
+	disconnected  bool
 	pion          *cotillartc.PionTransport
 	transport     *loggingTransport
 	mediaTr       *cotillartc.CallMediaTransport
@@ -50,10 +59,12 @@ type Manager struct {
 	reconnecting  bool
 	lastReconnect time.Time
 
-	dmByPeer       map[string]dmEntry
-	dmPeerByRoom   map[string]string
-	pendingInvites map[string]*cot.DirectInvite
-	attachments    map[string][]byte
+	dmByPeer        map[string]dmEntry
+	dmPeerByRoom    map[string]string
+	pendingInvites  map[string]pendingInviteEntry
+	receivedInvites []store.PendingDMInvite
+	attachments     map[string][]byte
+	callFrames      map[string][]store.ReceivedCallFrame
 
 	callStopCh   chan struct{}
 	callStarted  time.Time
@@ -77,8 +88,9 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		cfg:            cot.DefaultConfig(),
 		dmByPeer:       make(map[string]dmEntry),
 		dmPeerByRoom:   make(map[string]string),
-		pendingInvites: make(map[string]*cot.DirectInvite),
+		pendingInvites: make(map[string]pendingInviteEntry),
 		attachments:    make(map[string][]byte),
+		callFrames:     make(map[string][]store.ReceivedCallFrame),
 	}
 }
 
@@ -197,11 +209,15 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 	m.roomCancel = cancel
 	m.roomID = roomID
 	m.roomKey = roomKey
+	m.channelInvite = invite
 	m.isCreator = isCreator
+	m.disconnected = false
 	m.dmByPeer = make(map[string]dmEntry)
 	m.dmPeerByRoom = make(map[string]string)
-	m.pendingInvites = make(map[string]*cot.DirectInvite)
+	m.pendingInvites = make(map[string]pendingInviteEntry)
+	m.receivedInvites = nil
 	m.attachments = make(map[string][]byte)
+	m.callFrames = make(map[string][]store.ReceivedCallFrame)
 	m.mu.Unlock()
 
 	var node *cot.Node
@@ -240,7 +256,10 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 			node.QueryPeers()
 		} else {
 			go node.BroadcastPeerInfo()
-			go func() { _ = node.RequestCatchUp() }()
+			go func() {
+				_ = node.JoinChannel(roomID)
+				_ = node.RequestCatchUp()
+			}()
 		}
 	})
 	pion.OnClose(func(addr string) {
