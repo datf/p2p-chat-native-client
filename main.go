@@ -33,8 +33,12 @@ func main() {
 		}()
 	}
 
-	a := app.NewWithID("io.cotilla.app")
-	win := a.NewWindow("Cotilla")
+	a := app.NewWithID("net.datf.cotilla")
+	title := a.Metadata().Name
+	if title == "" {
+		title = "Cotilla"
+	}
+	win := a.NewWindow(title)
 	win.Resize(fyne.NewSize(1120, 720))
 
 	state := store.NewAppState()

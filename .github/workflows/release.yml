@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   release-desktop:
-    name: Build Desktop (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Package Desktop (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -28,10 +28,7 @@ jobs:
             goarch: arm64
             runner: ubuntu-24.04-arm
           - goos: darwin
-            goarch: arm64
-            runner: macos-latest
-          - goos: darwin
-            goarch: amd64
+            goarch: universal
             runner: macos-latest
           - goos: windows
             goarch: amd64
@@ -49,27 +46,35 @@ jobs:
         if: matrix.goos == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev xz-utils
 
-      - name: Build desktop release archive
+      - name: Install Fyne CLI
+        shell: bash
+        run: |
+          go install fyne.io/tools/cmd/fyne@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Package desktop release bundle
         shell: bash
         env:
           VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+          APP_BUILD: ${{ github.run_number }}
         run: |
-          make release-bin \
+          make release-package \
             VERSION="${VERSION}" \
+            APP_BUILD="${APP_BUILD}" \
             TARGET_GOOS="${{ matrix.goos }}" \
             TARGET_GOARCH="${{ matrix.goarch }}"
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v7
         with:
-          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/release/p2p-chat-native-client-*
           if-no-files-found: error
 
   release-android:
-    name: Build Android APK
+    name: Package Android APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -89,6 +94,7 @@ jobs:
       - name: Package Android APK
         env:
           VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+          APP_BUILD: ${{ github.run_number }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -108,11 +114,10 @@ jobs:
             app_ver="0.1.0"
           fi
 
+          # Reads ID (net.datf.cotilla), Name (Cotilla), and Icon (Icon.png) from FyneApp.toml
           fyne package -os android \
-            -app-id io.cotilla.app \
-            -name Cotilla \
-            -icon Icon.png \
-            -app-version "${app_ver}"
+            -app-version "${app_ver}" \
+            -app-build "${APP_BUILD:-1}"
 
           mkdir -p dist/release
           out_apk="dist/release/p2p-chat-native-client-${VERSION}-android.apk"

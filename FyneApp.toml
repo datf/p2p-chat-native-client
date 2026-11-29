@@ -3,9 +3,9 @@ Website = "https://github.com/datf/p2p-chat-native-client"
 [Details]
 Icon = "Icon.png"
 Name = "Cotilla"
-ID = "io.cotilla.app"
+ID = "net.datf.cotilla"
 Version = "0.1.0"
-Build = 1
+Build = 2
 
 [LinuxAndBSD]
 GenericName = "E2EE P2P Chat & Voice"

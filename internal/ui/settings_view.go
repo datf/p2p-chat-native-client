@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -81,6 +82,8 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		}
 	})
 
+	aboutLbl := widget.NewLabel(formatAppAbout())
+
 	form := widget.NewForm(
 		widget.NewFormItem("Signaling Gateway", sigEntry),
 		widget.NewFormItem("Theme", themeSelect),
@@ -89,6 +92,7 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		widget.NewFormItem("Ed25519 Key", signLbl),
 		widget.NewFormItem("X25519 Key", encLbl),
 		widget.NewFormItem("Identity Seed", container.NewBorder(nil, nil, nil, container.NewHBox(copySeedBtn, resetIDBtn), seedEntry)),
+		widget.NewFormItem("About", aboutLbl),
 	)
 
 	d := dialog.NewCustomConfirm("Settings", "Save", "Close", container.NewPadded(form), func(save bool) {
@@ -121,4 +125,28 @@ func deviceNames(devs []media.DeviceInfo) []string {
 		out = append(out, d.Name)
 	}
 	return out
+}
+
+func formatAppAbout() string {
+	app := fyne.CurrentApp()
+	if app == nil {
+		return "Cotilla (net.datf.cotilla)"
+	}
+	m := app.Metadata()
+	name := m.Name
+	if name == "" {
+		name = "Cotilla"
+	}
+	id := m.ID
+	if id == "" {
+		id = "net.datf.cotilla"
+	}
+	ver := m.Version
+	if ver == "" {
+		ver = "dev"
+	}
+	if m.Build > 0 {
+		return fmt.Sprintf("%s v%s (build %d) • %s", name, ver, m.Build, id)
+	}
+	return fmt.Sprintf("%s v%s • %s", name, ver, id)
 }
