@@ -6,7 +6,7 @@ TARGET_GOOS ?= $(shell $(GO) env GOOS)
 TARGET_GOARCH ?= $(shell $(GO) env GOARCH)
 RELEASE_DIST := dist/release
 
-.PHONY: all build build-headless test test-short race vet fmt-check vendor-android release-package release-bin clean
+.PHONY: all build build-headless test test-short race vet fmt-check vendor-android check-android-tools package-android release-package release-bin clean
 
 all: build build-headless test-short
 
@@ -39,6 +39,35 @@ fmt-check:
 vendor-android:
 	$(GO) mod vendor
 	@sed -i '/\/\/go:linkname zoneCache/d' vendor/github.com/wlynxg/anet/interface_android.go 2>/dev/null || true
+
+CONTAINER_ENGINE ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
+FYNE_CROSS ?= $(shell command -v fyne-cross 2>/dev/null || echo $(shell $(GO) env GOPATH)/bin/fyne-cross)
+ANDROID_KEYSTORE ?= release.keystore
+ANDROID_KEYSTORE_PASS ?= cotilla123
+ANDROID_KEY_ALIAS ?= cotilla
+ANDROID_KEY_PASS ?= $(ANDROID_KEYSTORE_PASS)
+
+check-android-tools:
+	@command -v $(GO) >/dev/null 2>&1 || (echo "Error: go is not installed." && exit 1)
+	@test -n "$(CONTAINER_ENGINE)" || (echo "Error: podman or docker is required for fyne-cross." && exit 1)
+	@test -x "$(FYNE_CROSS)" || command -v fyne-cross >/dev/null 2>&1 || (echo "Installing fyne-cross..." && $(GO) install github.com/fyne-io/fyne-cross@latest)
+
+$(ANDROID_KEYSTORE):
+	keytool -genkeypair -v -keystore $(ANDROID_KEYSTORE) \
+		-alias $(ANDROID_KEY_ALIAS) -keyalg RSA -keysize 2048 -validity 10000 \
+		-storepass $(ANDROID_KEYSTORE_PASS) -keypass $(ANDROID_KEY_PASS) \
+		-dname "CN=Cotilla, OU=Dev, O=Cotilla, L=Local, S=Local, C=US"
+
+package-android: check-android-tools vendor-android $(ANDROID_KEYSTORE)
+	$(FYNE_CROSS) android -app-id net.datf.cotilla -name Cotilla -release \
+		-keystore $(ANDROID_KEYSTORE) -keystore-pass $(ANDROID_KEYSTORE_PASS) \
+		-key-name $(ANDROID_KEY_ALIAS) -key-pass $(ANDROID_KEY_PASS) \
+		-tags nocgo
+	@mkdir -p $(RELEASE_DIST)
+	@if [ -f fyne-cross/dist/android/Cotilla.apk ]; then \
+		cp fyne-cross/dist/android/Cotilla.apk $(RELEASE_DIST)/Cotilla.apk; \
+		echo "Built $(RELEASE_DIST)/Cotilla.apk"; \
+	fi
 
 release-package:
 	@set -eu; \

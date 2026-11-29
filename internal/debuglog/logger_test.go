@@ -45,4 +45,12 @@ func TestLoggerWirePacketAndClear(t *testing.T) {
 	if l.Count() != 0 {
 		t.Fatal("expected empty count after Clear")
 	}
+
+	if _, err := l.Writer().Write([]byte("hello system log\n")); err != nil {
+		t.Fatalf("Writer().Write: %v", err)
+	}
+	sys := l.Filter("hello", ProtoSystem, DirInternal)
+	if len(sys) != 1 || sys[0].Summary != "hello system log" {
+		t.Fatalf("expected 1 SYSTEM log entry, got %+v", sys)
+	}
 }

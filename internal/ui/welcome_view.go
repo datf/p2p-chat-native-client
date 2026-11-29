@@ -20,6 +20,7 @@ type WelcomeView struct {
 	CreateBtn    *widget.Button
 	JoinEntry    *widget.Entry
 	JoinBtn      *widget.Button
+	ImportBtn    *widget.Button
 	SettingsBtn  *widget.Button
 	RecentList   *widget.List
 	recent       []store.RecentRoom
@@ -31,6 +32,7 @@ func NewWelcomeView(
 	state *store.AppState,
 	onCreate func(),
 	onJoin func(link string),
+	onImportSeed func(),
 	onSettings func(),
 ) *WelcomeView {
 	v := &WelcomeView{
@@ -70,6 +72,7 @@ func NewWelcomeView(
 		}
 	}
 
+	v.ImportBtn = widget.NewButtonWithIcon("Import Seed", theme.FolderOpenIcon(), onImportSeed)
 	v.SettingsBtn = widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), onSettings)
 
 	v.RecentList = widget.NewList(
@@ -117,7 +120,7 @@ func NewWelcomeView(
 		joinBox,
 		widget.NewSeparator(),
 		recentCard,
-		container.NewHBox(layout.NewSpacer(), v.SettingsBtn),
+		container.NewHBox(v.ImportBtn, layout.NewSpacer(), v.SettingsBtn),
 	)
 
 	v.Root = container.NewCenter(container.NewPadded(card))

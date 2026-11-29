@@ -2,9 +2,16 @@ package ui
 
 import (
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"os"
 	"strings"
+	"sync"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -12,25 +19,29 @@ import (
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
+const maxInlinePreviewBytes = 15 << 20 // 15 MiB
+
 // ChatFeedCallbacks groups user actions triggered from the chat feed.
 type ChatFeedCallbacks struct {
-	OnSend      func(text string)
-	OnAttach    func()
-	OnDownload  func(fileID string)
-	OnSaveFile  func(item store.MessageItem)
-	OnInvite    func()
-	OnRotateKey func()
-	OnCall      func()
-	OnSettings  func()
-	OnLeave     func()
+	OnSend           func(text string)
+	OnAttach         func()
+	OnDownload       func(fileID string)
+	OnCancelDownload func(fileID string)
+	OnOpenFile       func(item store.MessageItem)
+	OnSaveFile       func(item store.MessageItem)
+	OnInvite         func()
+	OnRotateKey      func()
+	OnCall           func()
+	OnSettings       func()
+	OnLeave          func()
 }
 
 // ChatFeedView renders the room header, eviction lockout banner, virtualized message list
-// with on-demand attachment controls, and the message composer.
+// with on-demand attachment controls & image previews, and the multi-line message composer.
 type ChatFeedView struct {
 	Root        fyne.CanvasObject
 	MessageList *widget.List
-	Input       *widget.Entry
+	Input       *ChatMultiLineEntry
 	SendBtn     *widget.Button
 	AttachBtn   *widget.Button
 	InviteBtn   *widget.Button
@@ -38,17 +49,25 @@ type ChatFeedView struct {
 	CallBtn     *widget.Button
 	SettingsBtn *widget.Button
 	LeaveBtn    *widget.Button
+	OverflowBtn *widget.Button
 	EvictBanner *fyne.Container
 	EpochBadge  *widget.Label
 	PeerBadge   *widget.Label
 
-	messages []store.MessageItem
-	cb       ChatFeedCallbacks
+	mobile     bool
+	messages   []store.MessageItem
+	cb         ChatFeedCallbacks
+	thumbMu    sync.RWMutex
+	thumbCache map[string]image.Image
 }
 
 // NewChatFeedView constructs the chat feed bound to state and callbacks.
-func NewChatFeedView(state *store.AppState, cb ChatFeedCallbacks) *ChatFeedView {
-	v := &ChatFeedView{cb: cb}
+func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb ChatFeedCallbacks) *ChatFeedView {
+	v := &ChatFeedView{
+		mobile:     mobile,
+		cb:         cb,
+		thumbCache: make(map[string]image.Image),
+	}
 
 	titleLbl := widget.NewLabelWithData(state.ActiveSessionTitle)
 	titleLbl.TextStyle = fyne.TextStyle{Bold: true}
@@ -62,11 +81,33 @@ func NewChatFeedView(state *store.AppState, cb ChatFeedCallbacks) *ChatFeedView 
 	v.LeaveBtn = widget.NewButtonWithIcon("Leave", theme.LogoutIcon(), cb.OnLeave)
 	v.LeaveBtn.Importance = widget.DangerImportance
 
-	header := container.NewBorder(nil, widget.NewSeparator(),
-		container.NewHBox(titleLbl, v.EpochBadge, v.PeerBadge),
-		container.NewHBox(v.InviteBtn, v.RotateBtn, v.CallBtn, v.SettingsBtn, v.LeaveBtn),
-		layout.NewSpacer(),
-	)
+	v.OverflowBtn = widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), nil)
+	v.OverflowBtn.OnTapped = func() {
+		if win == nil {
+			return
+		}
+		menu := fyne.NewMenu("",
+			fyne.NewMenuItem("Invite Link & QR", cb.OnInvite),
+			fyne.NewMenuItem("Rotate Epoch Key", cb.OnRotateKey),
+			fyne.NewMenuItem("Settings", cb.OnSettings),
+			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem("Leave Room", cb.OnLeave),
+		)
+		pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(v.OverflowBtn)
+		pos.Y += v.OverflowBtn.Size().Height
+		widget.ShowPopUpMenuAtPosition(menu, win.Canvas(), pos)
+	}
+
+	var headerLeft, headerRight fyne.CanvasObject
+	if mobile {
+		headerLeft = container.NewHBox(titleLbl)
+		headerRight = container.NewHBox(v.CallBtn, v.OverflowBtn)
+	} else {
+		headerLeft = container.NewHBox(titleLbl, v.EpochBadge, v.PeerBadge)
+		headerRight = container.NewHBox(v.InviteBtn, v.RotateBtn, v.CallBtn, v.SettingsBtn, v.LeaveBtn)
+	}
+
+	header := container.NewBorder(nil, widget.NewSeparator(), headerLeft, headerRight, layout.NewSpacer())
 
 	evictLbl := widget.NewLabelWithStyle(
 		"You were evicted from this group room. Sending is disabled here, but isolated 1:1 DMs remain active.",
@@ -88,30 +129,41 @@ func NewChatFeedView(state *store.AppState, cb ChatFeedCallbacks) *ChatFeedView 
 			prog.Hide()
 			actionBtn := widget.NewButton("Download", nil)
 			actionBtn.Hide()
-			topRow := container.NewHBox(author, ts, layout.NewSpacer(), actionBtn)
-			return container.NewVBox(topRow, body, prog)
+			secondBtn := widget.NewButton("Open", nil)
+			secondBtn.Hide()
+			preview := canvas.NewImageFromImage(nil)
+			preview.FillMode = canvas.ImageFillContain
+			preview.ScaleMode = canvas.ImageScaleSmooth
+			preview.SetMinSize(fyne.NewSize(220, 140))
+			preview.Hide()
+			topRow := container.NewHBox(author, ts, layout.NewSpacer(), secondBtn, actionBtn)
+			return container.NewVBox(topRow, body, prog, preview)
 		},
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
 			if id < 0 || id >= len(v.messages) {
 				return
 			}
-			v.bindMessageRow(v.messages[id], obj.(*fyne.Container))
+			v.bindMessageRow(id, v.messages[id], obj.(*fyne.Container))
 		},
 	)
 
-	v.Input = widget.NewEntry()
-	v.Input.SetPlaceHolder("Write an encrypted message...")
 	send := func() {
 		text := strings.TrimSpace(v.Input.Text)
 		if text == "" {
 			return
 		}
 		v.Input.SetText("")
+		v.Input.Refresh()
 		if v.cb.OnSend != nil {
 			v.cb.OnSend(text)
 		}
 	}
-	v.Input.OnSubmitted = func(_ string) { send() }
+	v.Input = NewChatMultiLineEntry(send)
+	v.Input.SetPlaceHolder("Write an encrypted message... (Ctrl+Enter to send)")
+	v.Input.OnChanged = func(_ string) {
+		v.Input.Refresh()
+	}
+
 	v.SendBtn = widget.NewButtonWithIcon("Send", theme.MailSendIcon(), send)
 	v.SendBtn.Importance = widget.HighImportance
 	v.AttachBtn = widget.NewButtonWithIcon("", theme.FileIcon(), cb.OnAttach)
@@ -123,17 +175,21 @@ func NewChatFeedView(state *store.AppState, cb ChatFeedCallbacks) *ChatFeedView 
 	return v
 }
 
-func (v *ChatFeedView) bindMessageRow(m store.MessageItem, box *fyne.Container) {
+func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageItem, box *fyne.Container) {
 	topRow := box.Objects[0].(*fyne.Container)
 	authorLbl := topRow.Objects[0].(*widget.Label)
 	tsLbl := topRow.Objects[1].(*widget.Label)
-	actionBtn := topRow.Objects[3].(*widget.Button)
+	secondBtn := topRow.Objects[3].(*widget.Button)
+	actionBtn := topRow.Objects[4].(*widget.Button)
 	bodyLbl := box.Objects[1].(*widget.Label)
 	prog := box.Objects[2].(*widget.ProgressBar)
+	preview := box.Objects[3].(*canvas.Image)
 
 	tsLbl.SetText(m.Timestamp.Format("15:04"))
 	prog.Hide()
 	actionBtn.Hide()
+	secondBtn.Hide()
+	preview.Hide()
 
 	switch m.Kind {
 	case store.MessageSystem:
@@ -145,13 +201,34 @@ func (v *ChatFeedView) bindMessageRow(m store.MessageItem, box *fyne.Container) 
 			author += " (You)"
 		}
 		authorLbl.SetText(author)
-		bodyLbl.SetText(fmt.Sprintf("[File] %s (%s)", m.FileName, formatByteSize(m.FileSize)))
+		summary := fmt.Sprintf("[File] %s (%s)", m.FileName, formatByteSize(m.FileSize))
+		if m.IsDownloading && m.TotalChunks > 0 {
+			summary = fmt.Sprintf("[File] %s (%s) — %d/%d chunks", m.FileName, formatByteSize(m.FileSize), m.ReceivedChunks, m.TotalChunks)
+		} else if m.DownloadError != "" {
+			summary = fmt.Sprintf("[File] %s (%s) — %s", m.FileName, formatByteSize(m.FileSize), m.DownloadError)
+		} else if m.Verified {
+			summary += " ✓"
+		}
+		bodyLbl.SetText(summary)
+
 		if m.IsDownloading {
 			prog.SetValue(m.Progress)
 			prog.Show()
+			fileID := m.FileID
+			actionBtn.SetText("Cancel")
+			actionBtn.OnTapped = func() {
+				if v.cb.OnCancelDownload != nil {
+					v.cb.OnCancelDownload(fileID)
+				}
+			}
+			actionBtn.Show()
 		} else if m.IsOffer && !m.Verified {
 			fileID := m.FileID
-			actionBtn.SetText("Download")
+			if m.DownloadError != "" {
+				actionBtn.SetText("Retry")
+			} else {
+				actionBtn.SetText("Download")
+			}
 			actionBtn.OnTapped = func() {
 				if v.cb.OnDownload != nil {
 					v.cb.OnDownload(fileID)
@@ -160,6 +237,15 @@ func (v *ChatFeedView) bindMessageRow(m store.MessageItem, box *fyne.Container) 
 			actionBtn.Show()
 		} else if m.Verified {
 			itemCopy := m
+			if m.LocalPath != "" {
+				secondBtn.SetText("Open")
+				secondBtn.OnTapped = func() {
+					if v.cb.OnOpenFile != nil {
+						v.cb.OnOpenFile(itemCopy)
+					}
+				}
+				secondBtn.Show()
+			}
 			actionBtn.SetText("Save File")
 			actionBtn.OnTapped = func() {
 				if v.cb.OnSaveFile != nil {
@@ -167,6 +253,13 @@ func (v *ChatFeedView) bindMessageRow(m store.MessageItem, box *fyne.Container) 
 				}
 			}
 			actionBtn.Show()
+
+			if img := v.loadInlinePreview(m); img != nil {
+				preview.Image = img
+				preview.Show()
+				preview.Refresh()
+				v.MessageList.SetItemHeight(rowID, 210)
+			}
 		}
 	default:
 		author := m.ShortAuthor
@@ -176,6 +269,31 @@ func (v *ChatFeedView) bindMessageRow(m store.MessageItem, box *fyne.Container) 
 		authorLbl.SetText(author)
 		bodyLbl.SetText(m.Text)
 	}
+}
+
+func (v *ChatFeedView) loadInlinePreview(m store.MessageItem) image.Image {
+	if !strings.HasPrefix(strings.ToLower(m.FileMIME), "image/") || m.LocalPath == "" || m.FileSize > maxInlinePreviewBytes {
+		return nil
+	}
+	v.thumbMu.RLock()
+	img, ok := v.thumbCache[m.FileID]
+	v.thumbMu.RUnlock()
+	if ok {
+		return img
+	}
+	f, err := os.Open(m.LocalPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	decoded, _, err := image.Decode(f)
+	if err != nil {
+		return nil
+	}
+	v.thumbMu.Lock()
+	v.thumbCache[m.FileID] = decoded
+	v.thumbMu.Unlock()
+	return decoded
 }
 
 // RefreshMessages updates the virtualized message feed and scrolls to bottom.
@@ -208,8 +326,24 @@ func (v *ChatFeedView) UpdateBadges(epoch, peers int) {
 	v.PeerBadge.SetText(fmt.Sprintf("%d peers", peers))
 }
 
+// SetCallActive updates the header Call button text/style when a call is active (especially on mobile).
+func (v *ChatFeedView) SetCallActive(active bool) {
+	if active && v.mobile {
+		v.CallBtn.SetText("Return to Call")
+		v.CallBtn.Importance = widget.HighImportance
+	} else if active {
+		v.CallBtn.SetText("In Call")
+		v.CallBtn.Importance = widget.HighImportance
+	} else {
+		v.CallBtn.SetText("Call")
+		v.CallBtn.Importance = widget.MediumImportance
+	}
+}
+
 func formatByteSize(b int64) string {
 	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(b)/(1<<30))
 	case b >= 1<<20:
 		return fmt.Sprintf("%.1f MB", float64(b)/(1<<20))
 	case b >= 1<<10:

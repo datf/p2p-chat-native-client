@@ -13,29 +13,41 @@ import (
 
 // MediaStageCallbacks groups call control actions on the media stage.
 type MediaStageCallbacks struct {
-	OnToggleMic    func()
-	OnToggleCam    func()
-	OnToggleScreen func()
-	OnLeaveCall    func()
+	OnToggleMic     func()
+	OnToggleCam     func()
+	OnToggleScreen  func()
+	OnToggleSpeaker func()
+	OnAudioMenu     func(anchor fyne.CanvasObject)
+	OnCameraMenu    func(anchor fyne.CanvasObject)
+	OnSwitchToChat  func()
+	OnLeaveCall     func()
 }
 
 // MediaStageView renders the SFrame-encrypted A/V call participant grid and media controls.
 type MediaStageView struct {
-	Root       fyne.CanvasObject
-	Grid       *fyne.Container
-	MicBtn     *widget.Button
-	CamBtn     *widget.Button
-	ScreenBtn  *widget.Button
-	LeaveBtn   *widget.Button
-	EpochLabel *widget.Label
-	ScopeLabel *widget.Label
-	tiles      map[string]*CallTile
+	Root          fyne.CanvasObject
+	Grid          *fyne.Container
+	MicBtn        *widget.Button
+	MicMenuBtn    *widget.Button
+	CamBtn        *widget.Button
+	CamMenuBtn    *widget.Button
+	SpeakerBtn    *widget.Button
+	ScreenBtn     *widget.Button
+	LeaveBtn      *widget.Button
+	SwitchChatBtn *widget.Button
+	EpochLabel    *widget.Label
+	ScopeLabel    *widget.Label
+	tiles         map[string]*CallTile
 }
 
 // NewMediaStageView builds the A/V stage bound to store.AppState call bindings.
-func NewMediaStageView(state *store.AppState, cb MediaStageCallbacks) *MediaStageView {
+func NewMediaStageView(state *store.AppState, mobile bool, cb MediaStageCallbacks) *MediaStageView {
+	tileSize := fyne.NewSize(210, 155)
+	if mobile {
+		tileSize = fyne.NewSize(155, 120)
+	}
 	v := &MediaStageView{
-		Grid:  container.NewGridWrap(fyne.NewSize(210, 155)),
+		Grid:  container.NewGridWrap(tileSize),
 		tiles: make(map[string]*CallTile),
 	}
 
@@ -43,18 +55,58 @@ func NewMediaStageView(state *store.AppState, cb MediaStageCallbacks) *MediaStag
 	v.EpochLabel = widget.NewLabel("Epoch 0")
 	durLabel := widget.NewLabelWithData(state.CallDuration)
 
+	v.SwitchChatBtn = widget.NewButtonWithIcon("Chat", theme.NavigateBackIcon(), func() {
+		if cb.OnSwitchToChat != nil {
+			cb.OnSwitchToChat()
+		}
+	})
+	if !mobile {
+		v.SwitchChatBtn.Hide()
+	}
+
 	v.MicBtn = widget.NewButtonWithIcon("Mic", theme.VolumeUpIcon(), cb.OnToggleMic)
+	v.MicMenuBtn = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), nil)
+	v.MicMenuBtn.OnTapped = func() {
+		if cb.OnAudioMenu != nil {
+			cb.OnAudioMenu(v.MicMenuBtn)
+		}
+	}
+
 	v.CamBtn = widget.NewButtonWithIcon("Cam", theme.MediaVideoIcon(), cb.OnToggleCam)
+	v.CamMenuBtn = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), nil)
+	v.CamMenuBtn.OnTapped = func() {
+		if cb.OnCameraMenu != nil {
+			cb.OnCameraMenu(v.CamMenuBtn)
+		}
+	}
+
+	v.SpeakerBtn = widget.NewButtonWithIcon("Spk", theme.VolumeUpIcon(), func() {
+		if cb.OnToggleSpeaker != nil {
+			cb.OnToggleSpeaker()
+		}
+	})
+
 	v.ScreenBtn = widget.NewButtonWithIcon("Screen", theme.ComputerIcon(), cb.OnToggleScreen)
+	if mobile {
+		v.ScreenBtn.Hide()
+	}
 	v.LeaveBtn = widget.NewButtonWithIcon("Hang Up", theme.MediaStopIcon(), cb.OnLeaveCall)
 	v.LeaveBtn.Importance = widget.DangerImportance
 
-	header := container.NewHBox(v.ScopeLabel, v.EpochLabel, layout.NewSpacer(), durLabel)
-	controls := container.NewHBox(layout.NewSpacer(), v.MicBtn, v.CamBtn, v.ScreenBtn, v.LeaveBtn, layout.NewSpacer())
+	header := container.NewHBox(v.SwitchChatBtn, v.ScopeLabel, v.EpochLabel, layout.NewSpacer(), durLabel)
+	controls := container.NewHBox(
+		layout.NewSpacer(),
+		container.NewHBox(v.MicBtn, v.MicMenuBtn),
+		v.SpeakerBtn,
+		container.NewHBox(v.CamBtn, v.CamMenuBtn),
+		v.ScreenBtn,
+		v.LeaveBtn,
+		layout.NewSpacer(),
+	)
 
 	v.Root = container.NewBorder(
 		container.NewVBox(header, widget.NewSeparator()),
-		container.NewVBox(widget.NewSeparator(), controls),
+		container.NewVBox(widget.NewSeparator(), container.NewHScroll(controls)),
 		nil, nil,
 		container.NewScroll(v.Grid),
 	)
@@ -86,7 +138,7 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 }
 
 // UpdateControls refreshes button importance and call scope badges.
-func (v *MediaStageView) UpdateControls(isDM bool, epoch int, mic, cam, screen bool) {
+func (v *MediaStageView) UpdateControls(isDM bool, epoch int, mic, cam, screen, outputMuted bool) {
 	if isDM {
 		v.ScopeLabel.SetText("1:1 DM SFrame Call")
 	} else {
@@ -96,6 +148,15 @@ func (v *MediaStageView) UpdateControls(isDM bool, epoch int, mic, cam, screen b
 	setToggleStyle(v.MicBtn, mic, "Mic On", "Mic Muted")
 	setToggleStyle(v.CamBtn, cam, "Cam On", "Cam Off")
 	setToggleStyle(v.ScreenBtn, screen, "Sharing", "Screen")
+	if outputMuted {
+		v.SpeakerBtn.SetText("Deaf")
+		v.SpeakerBtn.SetIcon(theme.VolumeMuteIcon())
+		v.SpeakerBtn.Importance = widget.WarningImportance
+	} else {
+		v.SpeakerBtn.SetText("Spk")
+		v.SpeakerBtn.SetIcon(theme.VolumeUpIcon())
+		v.SpeakerBtn.Importance = widget.MediumImportance
+	}
 }
 
 func setToggleStyle(btn *widget.Button, active bool, onText, offText string) {

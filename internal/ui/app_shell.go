@@ -2,28 +2,45 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
+	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/p2p-chat-native-client/internal/media"
+	"github.com/datf/p2p-chat-native-client/internal/platform"
 	"github.com/datf/p2p-chat-native-client/internal/session"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
 const (
-	prefSeedKey      = "cotilla.identity.seed"
-	prefSignalingKey = "cotilla.signaling.url"
-	prefDarkThemeKey = "cotilla.theme.dark"
-	prefRecentKey    = "cotilla.recent.rooms"
+	prefSeedKey          = "cotilla.identity.seed"
+	prefSignalingKey     = "cotilla.signaling.url"
+	prefDarkThemeKey     = "cotilla.theme.dark"
+	prefRecentKey        = "cotilla.recent.rooms"
+	prefAudioInputKey    = "cotilla.audio.input"
+	prefAudioOutputKey   = "cotilla.audio.output"
+	prefVideoInputKey    = "cotilla.video.input"
+	prefSTUNURLsKey      = "cotilla.ice.stun_urls"
+	prefNotificationsKey = "cotilla.notifications.enabled"
 )
+
+// AppShellOptions configures optional runtime UI modes.
+type AppShellOptions struct {
+	ForceMobile bool
+}
 
 // AppShell is the top-level Fyne v2.8 UI controller wiring store.AppState and session.Manager
 // to the Welcome screen, Workspace (Sidebar + ChatFeed + MediaStage), and dialogs.
@@ -43,8 +60,13 @@ type AppShell struct {
 	rootStack            *fyne.Container
 	workspaceBox         *fyne.Container
 	mainArea             *fyne.Container
+	isMobile             bool
+	mobileCallFocused    bool
 	darkMode             bool
+	notificationsEnabled bool
+	stunURLs             []string
 	lastToastID          int64
+	lastNotifiedMsgID    string
 	suppressModalDialogs bool
 }
 
@@ -96,18 +118,28 @@ func (s *AppShell) UISnapshot() UISnapshot {
 
 // NewAppShell initializes preferences, identity, views, and reactive state listeners.
 func NewAppShell(app fyne.App, win fyne.Window, state *store.AppState, mgr *session.Manager, med *media.Manager) *AppShell {
+	return NewAppShellWithOptions(app, win, state, mgr, med, AppShellOptions{})
+}
+
+// NewAppShellWithOptions initializes the UI shell with explicit layout/runtime options.
+func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState, mgr *session.Manager, med *media.Manager, opts AppShellOptions) *AppShell {
+	mobile := opts.ForceMobile || fyne.CurrentDevice().IsMobile()
 	sh := &AppShell{
-		App:      app,
-		Win:      win,
-		State:    state,
-		Manager:  mgr,
-		Media:    med,
-		darkMode: true,
+		App:                  app,
+		Win:                  win,
+		State:                state,
+		Manager:              mgr,
+		Media:                med,
+		isMobile:             mobile,
+		darkMode:             true,
+		notificationsEnabled: true,
 	}
 	sh.loadPreferences()
 	sh.applyTheme()
 	sh.buildViews()
 	sh.bindState()
+	sh.setupSystemTray()
+	sh.setupBackNavigation()
 	win.SetContent(sh.rootStack)
 	return sh
 }
@@ -115,10 +147,29 @@ func NewAppShell(app fyne.App, win fyne.Window, state *store.AppState, mgr *sess
 func (s *AppShell) loadPreferences() {
 	prefs := s.App.Preferences()
 	s.darkMode = prefs.BoolWithFallback(prefDarkThemeKey, true)
+	s.notificationsEnabled = prefs.BoolWithFallback(prefNotificationsKey, true)
 
 	if savedSig := prefs.StringWithFallback(prefSignalingKey, ""); savedSig != "" && s.Manager.SignalingURL() == session.DefaultSignalingURL {
 		s.Manager.SetSignalingURL(savedSig)
 	}
+	if savedSTUN := prefs.StringWithFallback(prefSTUNURLsKey, ""); savedSTUN != "" {
+		if parsed, err := ParseAndValidateSTUNURLs(savedSTUN); err == nil && len(parsed) > 0 {
+			s.stunURLs = parsed
+			s.Manager.SetSTUNURLs(parsed)
+		}
+	}
+	if s.Media != nil {
+		if inID := prefs.StringWithFallback(prefAudioInputKey, "default"); inID != "" {
+			_ = s.Media.SetAudioInputDevice(inID)
+		}
+		if outID := prefs.StringWithFallback(prefAudioOutputKey, "default"); outID != "" {
+			_ = s.Media.SetAudioOutputDevice(outID)
+		}
+		if camID := prefs.StringWithFallback(prefVideoInputKey, "default"); camID != "" {
+			_ = s.Media.SetVideoInputDevice(camID)
+		}
+	}
+
 	if seedHex := prefs.StringWithFallback(prefSeedKey, ""); seedHex != "" {
 		if err := s.Manager.SetIdentityFromSeedHex(seedHex); err != nil {
 			if fresh, err := s.Manager.GenerateIdentity(); err == nil {
@@ -153,6 +204,52 @@ func (s *AppShell) applyTheme() {
 	}
 }
 
+func (s *AppShell) setupSystemTray() {
+	if s.isMobile {
+		return
+	}
+	deskApp, ok := s.App.(desktop.App)
+	if !ok {
+		return
+	}
+	menu := fyne.NewMenu("Cotilla",
+		fyne.NewMenuItem("Show Cotilla", func() {
+			s.Win.Show()
+			s.Win.RequestFocus()
+		}),
+		fyne.NewMenuItem("Toggle Mic", func() {
+			_ = s.Manager.ToggleMic()
+		}),
+	)
+	deskApp.SetSystemTrayMenu(menu)
+}
+
+func (s *AppShell) setupBackNavigation() {
+	if s.Win == nil || s.Win.Canvas() == nil {
+		return
+	}
+	s.Win.Canvas().SetOnTypedKey(func(ev *fyne.KeyEvent) {
+		if ev == nil || ev.Name != fyne.KeyEscape {
+			return
+		}
+		if s.isMobile && s.mobileCallFocused {
+			s.mobileCallFocused = false
+			s.refreshMainAreaLayout()
+			return
+		}
+		if active, _ := s.State.ActiveSessionID.Get(); active != "" && active != "main" {
+			s.State.SelectSession("main")
+		}
+	})
+}
+
+func (s *AppShell) notify(title, body string) {
+	if !s.notificationsEnabled || s.suppressModalDialogs || s.App == nil {
+		return
+	}
+	s.App.SendNotification(fyne.NewNotification(title, body))
+}
+
 func (s *AppShell) buildViews() {
 	s.Welcome = NewWelcomeView(
 		s.State,
@@ -165,6 +262,16 @@ func (s *AppShell) buildViews() {
 			if err := s.Manager.JoinRoomFromLink(link); err != nil {
 				dialog.ShowError(err, s.Win)
 			}
+		},
+		func() {
+			ShowSeedImportFilePicker(s.Win, s.isMobile, func(seedHex string) {
+				if err := s.Manager.SetIdentityFromSeedHex(seedHex); err != nil {
+					dialog.ShowError(err, s.Win)
+					return
+				}
+				s.App.Preferences().SetString(prefSeedKey, seedHex)
+				s.State.PushToast("Imported identity seed", false)
+			})
 		},
 		s.openSettings,
 	)
@@ -182,6 +289,18 @@ func (s *AppShell) buildViews() {
 			peer.InvitedBy = s.Manager.InvitedBy(peer.Address)
 			ShowPeerDetailsDialog(s.Win, peer)
 		},
+		OnToggleMute: func(peerAddr string) {
+			muted := !s.Media.IsPeerMuted(peerAddr)
+			s.Media.SetPeerMuted(peerAddr, muted)
+			if muted {
+				s.State.PushToast("Muted "+store.ShortAddr(peerAddr), false)
+			} else {
+				s.State.PushToast("Unmuted "+store.ShortAddr(peerAddr), false)
+			}
+		},
+		IsPeerMuted: func(peerAddr string) bool {
+			return s.Media.IsPeerMuted(peerAddr)
+		},
 		OnEvictPeer: func(peer store.PeerInfo) {
 			ShowEvictPeerDialog(s.Win, peer, func(reason string) {
 				if err := s.Manager.EvictPeer(peer.Address, reason); err != nil {
@@ -191,7 +310,7 @@ func (s *AppShell) buildViews() {
 		},
 	})
 
-	s.ChatFeed = NewChatFeedView(s.State, ChatFeedCallbacks{
+	s.ChatFeed = NewChatFeedView(s.Win, s.State, s.isMobile, ChatFeedCallbacks{
 		OnSend: func(text string) {
 			scope, _ := s.State.ActiveSessionID.Get()
 			if err := s.Manager.SendMessage(scope, text); err != nil {
@@ -204,6 +323,10 @@ func (s *AppShell) buildViews() {
 				dialog.ShowError(err, s.Win)
 			}
 		},
+		OnCancelDownload: func(fileID string) {
+			s.Manager.CancelAttachmentDownload(fileID)
+		},
+		OnOpenFile: s.openAttachmentFile,
 		OnSaveFile: s.saveAttachmentFile,
 		OnInvite: func() {
 			link, err := s.Manager.GetInviteLink()
@@ -218,22 +341,55 @@ func (s *AppShell) buildViews() {
 				dialog.ShowError(err, s.Win)
 			}
 		},
-		OnCall:     s.toggleActiveScopeCall,
+		OnCall:     s.onHeaderCallTapped,
 		OnSettings: s.openSettings,
 		OnLeave: func() {
 			ShowLeaveConfirmDialog(s.Win, func() { _ = s.Manager.LeaveRoom() })
 		},
 	})
 
-	s.MediaStage = NewMediaStageView(s.State, MediaStageCallbacks{
-		OnToggleMic:    func() { _ = s.Manager.ToggleMic() },
-		OnToggleCam:    func() { _ = s.Manager.ToggleCam() },
+	s.MediaStage = NewMediaStageView(s.State, s.isMobile, MediaStageCallbacks{
+		OnToggleMic: func() {
+			mic, _ := s.State.MicEnabled.Get()
+			if !mic && !platform.EnsureAudioPermission() {
+				dialog.ShowInformation("Microphone Permission", "Please grant microphone permission in Android settings to enable audio.", s.Win)
+				return
+			}
+			_ = s.Manager.ToggleMic()
+		},
+		OnToggleCam: func() {
+			cam, _ := s.State.CamEnabled.Get()
+			if !cam && !platform.EnsureCameraPermission() {
+				dialog.ShowInformation("Camera Permission", "Please grant camera permission in Android settings to enable video.", s.Win)
+				return
+			}
+			_ = s.Manager.ToggleCam()
+		},
 		OnToggleScreen: func() { _ = s.Manager.ToggleScreen() },
-		OnLeaveCall:    func() { _ = s.Manager.LeaveCall() },
+		OnToggleSpeaker: func() {
+			s.Media.SetOutputMuted(!s.Media.IsOutputMuted())
+			s.refreshCallControls()
+		},
+		OnAudioMenu: func(anchor fyne.CanvasObject) {
+			ShowAudioDeviceMenu(s.Win, anchor, s.Media,
+				func(id string) { s.App.Preferences().SetString(prefAudioInputKey, id) },
+				func(id string) { s.App.Preferences().SetString(prefAudioOutputKey, id) },
+			)
+		},
+		OnCameraMenu: func(anchor fyne.CanvasObject) {
+			ShowCameraDeviceMenu(s.Win, anchor, s.Media,
+				func(id string) { s.App.Preferences().SetString(prefVideoInputKey, id) },
+			)
+		},
+		OnSwitchToChat: func() {
+			s.mobileCallFocused = false
+			s.refreshMainAreaLayout()
+		},
+		OnLeaveCall: func() { _ = s.Manager.LeaveCall() },
 	})
 
 	s.mainArea = container.NewMax(s.ChatFeed.Root)
-	if fyne.CurrentDevice().IsMobile() {
+	if s.isMobile {
 		tabs := container.NewAppTabs(
 			container.NewTabItemWithIcon("Chat", theme.MailComposeIcon(), s.mainArea),
 			container.NewTabItemWithIcon("Room", theme.AccountIcon(), s.Sidebar.Root),
@@ -257,6 +413,7 @@ func (s *AppShell) bindState() {
 				s.Welcome.Root.Hide()
 				s.workspaceBox.Show()
 			} else {
+				s.mobileCallFocused = false
 				s.workspaceBox.Hide()
 				s.Welcome.Root.Show()
 			}
@@ -283,23 +440,13 @@ func (s *AppShell) bindState() {
 	s.State.ActiveSessionID.AddListener(refreshLockout)
 
 	refreshCall := binding.NewDataListener(func() {
-		joined, _ := s.State.CallJoined.Get()
-		isDM, _ := s.State.CallIsDM.Get()
-		ep, _ := s.State.CallEpoch.Get()
-		mic, _ := s.State.MicEnabled.Get()
-		cam, _ := s.State.CamEnabled.Get()
-		scr, _ := s.State.ScreenEnabled.Get()
 		fyne.Do(func() {
-			s.Sidebar.SetCallActive(joined)
-			s.MediaStage.UpdateControls(isDM, ep, mic, cam, scr)
-			if joined {
-				split := container.NewVSplit(s.MediaStage.Root, s.ChatFeed.Root)
-				split.Offset = 0.45
-				s.mainArea.Objects = []fyne.CanvasObject{split}
-			} else {
-				s.mainArea.Objects = []fyne.CanvasObject{s.ChatFeed.Root}
+			joined, _ := s.State.CallJoined.Get()
+			if !joined {
+				s.mobileCallFocused = false
 			}
-			s.mainArea.Refresh()
+			s.refreshCallControls()
+			s.refreshMainAreaLayout()
 		})
 	})
 	s.State.CallJoined.AddListener(refreshCall)
@@ -317,13 +464,57 @@ func (s *AppShell) bindState() {
 	})
 }
 
+func (s *AppShell) refreshCallControls() {
+	joined, _ := s.State.CallJoined.Get()
+	isDM, _ := s.State.CallIsDM.Get()
+	ep, _ := s.State.CallEpoch.Get()
+	mic, _ := s.State.MicEnabled.Get()
+	cam, _ := s.State.CamEnabled.Get()
+	scr, _ := s.State.ScreenEnabled.Get()
+	s.Sidebar.SetCallActive(joined)
+	s.ChatFeed.SetCallActive(joined)
+	s.MediaStage.UpdateControls(isDM, ep, mic, cam, scr, s.Media.IsOutputMuted())
+}
+
+func (s *AppShell) refreshMainAreaLayout() {
+	joined, _ := s.State.CallJoined.Get()
+	if s.isMobile {
+		if joined && s.mobileCallFocused {
+			s.mainArea.Objects = []fyne.CanvasObject{s.MediaStage.Root}
+		} else {
+			s.mainArea.Objects = []fyne.CanvasObject{s.ChatFeed.Root}
+		}
+	} else {
+		if joined {
+			split := container.NewVSplit(s.MediaStage.Root, s.ChatFeed.Root)
+			split.Offset = 0.45
+			s.mainArea.Objects = []fyne.CanvasObject{split}
+		} else {
+			s.mainArea.Objects = []fyne.CanvasObject{s.ChatFeed.Root}
+		}
+	}
+	s.mainArea.Refresh()
+}
+
 func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 	switch topic {
 	case store.TopicSessions:
 		s.Sidebar.RefreshSessions(s.State.SessionsSnapshot())
 	case store.TopicMessages:
 		scope, _ := s.State.ActiveSessionID.Get()
-		s.ChatFeed.RefreshMessages(s.State.MessagesSnapshot(scope))
+		msgs := s.State.MessagesSnapshot(scope)
+		s.ChatFeed.RefreshMessages(msgs)
+		if len(msgs) > 0 {
+			last := msgs[len(msgs)-1]
+			if !last.IsSelf && last.Kind != store.MessageSystem && last.ID != "" && last.ID != s.lastNotifiedMsgID {
+				s.lastNotifiedMsgID = last.ID
+				body := last.Text
+				if last.Kind == store.MessageAttachment {
+					body = "Shared file: " + last.FileName
+				}
+				s.notify("Message from "+last.ShortAuthor, body)
+			}
+		}
 	case store.TopicPeers:
 		s.Sidebar.RefreshPeers(s.State.PeersSnapshot())
 	case store.TopicCallPeers:
@@ -332,16 +523,18 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 		s.Welcome.RefreshRecent(s.State.RecentRoomsSnapshot())
 		s.saveRecentRooms()
 	case store.TopicDMInvite:
-		if s.suppressModalDialogs {
-			return
-		}
 		if inv := s.State.PendingDMInviteSnapshot(); inv != nil && inv.Invite != nil {
+			s.notify("1:1 DM Invite", "Direct message invite from "+store.ShortAddr(inv.From))
+			if s.suppressModalDialogs {
+				return
+			}
 			invID := inv.Invite.InviteID
 			ShowDMInviteDialog(s.Win, *inv, func(accept bool) {
 				_ = s.Manager.RespondDM(invID, accept)
 			})
 		}
 	case store.TopicEviction:
+		s.notify("Evicted", "You were removed from the group room.")
 		if s.suppressModalDialogs {
 			return
 		}
@@ -354,23 +547,59 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 	}
 }
 
+func (s *AppShell) onHeaderCallTapped() {
+	joined, _ := s.State.CallJoined.Get()
+	if joined && s.isMobile {
+		s.mobileCallFocused = true
+		s.refreshMainAreaLayout()
+		return
+	}
+	s.toggleActiveScopeCall()
+}
+
 func (s *AppShell) toggleActiveScopeCall() {
 	joined, _ := s.State.CallJoined.Get()
 	if joined {
 		_ = s.Manager.LeaveCall()
 		return
 	}
+	if !platform.EnsureAudioPermission() {
+		dialog.ShowInformation("Microphone Permission", "Please grant microphone permission in Android settings to join calls.", s.Win)
+		return
+	}
 	scope, _ := s.State.ActiveSessionID.Get()
 	isDM := scope != "" && scope != "main"
+	if s.isMobile {
+		s.mobileCallFocused = true
+	}
 	if err := s.Manager.JoinCall(scope, isDM, cot.CallOptions{Audio: true}); err != nil {
+		s.mobileCallFocused = false
 		dialog.ShowError(err, s.Win)
 	}
 }
 
 func (s *AppShell) openSettings() {
-	ShowSettingsDialog(s.Win, s.Manager, s.Media, s.darkMode, SettingsCallbacks{
+	ShowSettingsDialog(s.Win, s.Manager, s.Media, SettingsOptions{
+		DarkMode:             s.darkMode,
+		NotificationsEnabled: s.notificationsEnabled,
+		Mobile:               s.isMobile,
+		STUNURLs:             s.stunURLs,
+	}, SettingsCallbacks{
 		OnSignalingChanged: func(url string) {
 			s.App.Preferences().SetString(prefSignalingKey, url)
+			if inRoom, _ := s.State.InRoom.Get(); inRoom && !s.suppressModalDialogs {
+				dialog.ShowConfirm("Signaling Gateway Updated", "Reconnect the active room to the new signaling gateway now?", func(ok bool) {
+					if ok {
+						go func() {
+							_ = s.Manager.Reconnect()
+						}()
+					}
+				}, s.Win)
+			}
+		},
+		OnSTUNChanged: func(urls []string) {
+			s.stunURLs = append([]string(nil), urls...)
+			s.App.Preferences().SetString(prefSTUNURLsKey, strings.Join(urls, ","))
 		},
 		OnThemeChanged: func(dark bool) {
 			s.darkMode = dark
@@ -380,11 +609,24 @@ func (s *AppShell) openSettings() {
 		OnIdentityChanged: func(seedHex string) {
 			s.App.Preferences().SetString(prefSeedKey, seedHex)
 		},
+		OnAudioInputChanged: func(id string) {
+			s.App.Preferences().SetString(prefAudioInputKey, id)
+		},
+		OnAudioOutputChanged: func(id string) {
+			s.App.Preferences().SetString(prefAudioOutputKey, id)
+		},
+		OnVideoInputChanged: func(id string) {
+			s.App.Preferences().SetString(prefVideoInputKey, id)
+		},
+		OnNotificationsChanged: func(enabled bool) {
+			s.notificationsEnabled = enabled
+			s.App.Preferences().SetBool(prefNotificationsKey, enabled)
+		},
 	})
 }
 
 func (s *AppShell) pickAndShareAttachment() {
-	dialog.ShowFileOpen(func(r fyne.URIReadCloser, err error) {
+	handleChosen := func(r fyne.URIReadCloser, err error) {
 		if err != nil {
 			dialog.ShowError(err, s.Win)
 			return
@@ -392,31 +634,65 @@ func (s *AppShell) pickAndShareAttachment() {
 		if r == nil {
 			return
 		}
-		defer r.Close()
-		data, err := io.ReadAll(r)
-		if err != nil {
-			dialog.ShowError(err, s.Win)
-			return
-		}
 		name := r.URI().Name()
 		mt := mime.TypeByExtension(filepath.Ext(name))
 		if mt == "" {
 			mt = "application/octet-stream"
 		}
-		if _, err := s.Manager.ShareAttachment(name, mt, data); err != nil {
-			dialog.ShowError(err, s.Win)
-		}
-	}, s.Win)
+		s.State.PushToast("Preparing "+name+"...", false)
+		go func() {
+			defer r.Close()
+			data, readErr := io.ReadAll(r)
+			if readErr != nil {
+				fyne.Do(func() { dialog.ShowError(readErr, s.Win) })
+				return
+			}
+			if _, shareErr := s.Manager.ShareAttachment(name, mt, data); shareErr != nil {
+				fyne.Do(func() { dialog.ShowError(shareErr, s.Win) })
+				return
+			}
+			s.State.PushToast(fmt.Sprintf("Shared %s (%s)", name, formatByteSize(int64(len(data)))), false)
+		}()
+	}
+
+	if !s.isMobile {
+		ShowDesktopModalFilePicker(s.Win, "Attach File", handleChosen)
+		return
+	}
+	dialog.ShowFileOpen(handleChosen, s.Win)
+}
+
+func (s *AppShell) openAttachmentFile(item store.MessageItem) {
+	p := item.LocalPath
+	if p == "" {
+		p, _ = s.Manager.GetAttachmentPath(item.FileID)
+	}
+	if p == "" {
+		return
+	}
+	u := storage.NewFileURI(p)
+	if urlObj, err := url.Parse(u.String()); err == nil {
+		_ = s.App.OpenURL(urlObj)
+	}
 }
 
 func (s *AppShell) saveAttachmentFile(item store.MessageItem) {
-	data, ok := s.Manager.GetAttachmentData(item.FileID)
-	if !ok {
-		data = item.Data
+	localPath := item.LocalPath
+	if localPath == "" {
+		localPath, _ = s.Manager.GetAttachmentPath(item.FileID)
 	}
-	if len(data) == 0 {
-		return
+	var fallbackData []byte
+	if localPath == "" {
+		data, ok := s.Manager.GetAttachmentData(item.FileID)
+		if !ok {
+			data = item.Data
+		}
+		if len(data) == 0 {
+			return
+		}
+		fallbackData = data
 	}
+
 	d := dialog.NewFileSave(func(w fyne.URIWriteCloser, err error) {
 		if err != nil {
 			dialog.ShowError(err, s.Win)
@@ -425,10 +701,24 @@ func (s *AppShell) saveAttachmentFile(item store.MessageItem) {
 		if w == nil {
 			return
 		}
-		defer w.Close()
-		if _, err := w.Write(data); err != nil {
-			dialog.ShowError(err, s.Win)
-		}
+		go func() {
+			defer w.Close()
+			if localPath != "" {
+				src, openErr := os.Open(localPath)
+				if openErr == nil {
+					defer src.Close()
+					if _, copyErr := io.Copy(w, src); copyErr != nil {
+						fyne.Do(func() { dialog.ShowError(copyErr, s.Win) })
+					}
+					return
+				}
+			}
+			if len(fallbackData) > 0 {
+				if _, writeErr := w.Write(fallbackData); writeErr != nil {
+					fyne.Do(func() { dialog.ShowError(writeErr, s.Win) })
+				}
+			}
+		}()
 	}, s.Win)
 	d.SetFileName(item.FileName)
 	d.Show()

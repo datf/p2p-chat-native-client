@@ -64,6 +64,7 @@ type Manager struct {
 	pendingInvites  map[string]pendingInviteEntry
 	receivedInvites []store.PendingDMInvite
 	attachments     map[string][]byte
+	attachmentPaths map[string]string
 	callFrames      map[string][]store.ReceivedCallFrame
 
 	callStopCh   chan struct{}
@@ -81,16 +82,17 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		med = media.NewManager(true)
 	}
 	return &Manager{
-		state:          state,
-		dbg:            dbg,
-		med:            med,
-		signalingURL:   DefaultSignalingURL,
-		cfg:            cot.DefaultConfig(),
-		dmByPeer:       make(map[string]dmEntry),
-		dmPeerByRoom:   make(map[string]string),
-		pendingInvites: make(map[string]pendingInviteEntry),
-		attachments:    make(map[string][]byte),
-		callFrames:     make(map[string][]store.ReceivedCallFrame),
+		state:           state,
+		dbg:             dbg,
+		med:             med,
+		signalingURL:    DefaultSignalingURL,
+		cfg:             cot.DefaultConfig(),
+		dmByPeer:        make(map[string]dmEntry),
+		dmPeerByRoom:    make(map[string]string),
+		pendingInvites:  make(map[string]pendingInviteEntry),
+		attachments:     make(map[string][]byte),
+		attachmentPaths: make(map[string]string),
+		callFrames:      make(map[string][]store.ReceivedCallFrame),
 	}
 }
 
@@ -217,6 +219,8 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 	m.pendingInvites = make(map[string]pendingInviteEntry)
 	m.receivedInvites = nil
 	m.attachments = make(map[string][]byte)
+	m.cleanupAttachmentFilesLocked()
+	m.attachmentPaths = make(map[string]string)
 	m.callFrames = make(map[string][]store.ReceivedCallFrame)
 	m.mu.Unlock()
 
@@ -320,6 +324,9 @@ func (m *Manager) teardownRoomLocked() {
 	m.transport = nil
 	m.activeCallID = ""
 	m.activeCallDM = false
+	m.cleanupAttachmentFilesLocked()
+	m.attachments = make(map[string][]byte)
+	m.attachmentPaths = make(map[string]string)
 	m.mu.Unlock()
 
 	if cancel != nil {

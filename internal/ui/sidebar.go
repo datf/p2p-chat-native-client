@@ -17,6 +17,8 @@ type SidebarCallbacks struct {
 	OnToggleCall    func()
 	OnStartDM       func(peerAddr string)
 	OnPeerDetails   func(peer store.PeerInfo)
+	OnToggleMute    func(peerAddr string)
+	IsPeerMuted     func(peerAddr string) bool
 	OnEvictPeer     func(peer store.PeerInfo)
 }
 
@@ -148,6 +150,10 @@ func (s *SidebarView) showPeerContextMenu(anchor fyne.CanvasObject, peer store.P
 	if s.win == nil {
 		return
 	}
+	muteLabel := "Mute Audio"
+	if s.cb.IsPeerMuted != nil && s.cb.IsPeerMuted(peer.Address) {
+		muteLabel = "Unmute Audio"
+	}
 	menu := fyne.NewMenu("",
 		fyne.NewMenuItem("Direct Message", func() {
 			if s.cb.OnStartDM != nil {
@@ -157,6 +163,11 @@ func (s *SidebarView) showPeerContextMenu(anchor fyne.CanvasObject, peer store.P
 		fyne.NewMenuItem("Peer Details", func() {
 			if s.cb.OnPeerDetails != nil {
 				s.cb.OnPeerDetails(peer)
+			}
+		}),
+		fyne.NewMenuItem(muteLabel, func() {
+			if s.cb.OnToggleMute != nil {
+				s.cb.OnToggleMute(peer.Address)
 			}
 		}),
 		fyne.NewMenuItemSeparator(),
@@ -171,13 +182,21 @@ func (s *SidebarView) showPeerContextMenu(anchor fyne.CanvasObject, peer store.P
 	widget.ShowPopUpMenuAtPosition(menu, s.win.Canvas(), pos)
 }
 
-// RefreshSessions updates the 1:1 DM list from the sessions snapshot.
+// RefreshSessions updates the group room unread badge and 1:1 DM list from the sessions snapshot.
 func (s *SidebarView) RefreshSessions(sessions []store.ChatSession) {
 	dms := make([]store.ChatSession, 0, len(sessions))
+	mainUnread := 0
 	for _, sess := range sessions {
 		if sess.IsDM {
 			dms = append(dms, sess)
+		} else if sess.ID == "main" {
+			mainUnread = sess.UnreadCount
 		}
+	}
+	if mainUnread > 0 {
+		s.MainRoomBtn.SetText(fmt.Sprintf("# Group Room (%d)", mainUnread))
+	} else {
+		s.MainRoomBtn.SetText("# Group Room")
 	}
 	s.dms = dms
 	s.DMList.Refresh()

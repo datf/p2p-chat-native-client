@@ -289,7 +289,14 @@ func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, k
 	}
 	switch mediaKind {
 	case cotillartc.MediaKindAudio:
-		speaking := m.med.ComputeSpeaking(plaintext)
+		pcm, err := m.med.DecodeAudio(plaintext)
+		speaking := false
+		if err == nil && len(pcm) > 0 {
+			speaking = media.ComputePCMSpeaking(pcm)
+			m.med.PlayAudio(fromPeer, pcm)
+		} else {
+			speaking = m.med.ComputeSpeaking(plaintext)
+		}
 		m.state.SetCallParticipantSpeaking(fromPeer, speaking)
 	case cotillartc.MediaKindVideo:
 		if img, err := m.med.VideoCodec.DecodeVP8(plaintext); err == nil && img != nil {

@@ -3,6 +3,7 @@ package debuglog
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,4 +166,21 @@ func shortID(s string) string {
 		return s[:8]
 	}
 	return s
+}
+
+type logWriter struct {
+	l *Logger
+}
+
+func (w logWriter) Write(p []byte) (int, error) {
+	line := strings.TrimSpace(string(p))
+	if line != "" {
+		w.l.Log(ProtoSystem, DirInternal, "system", "local", "log", line, "")
+	}
+	return len(p), nil
+}
+
+// Writer returns an io.Writer that tees standard Go log output into the inspector as SYSTEM entries.
+func (l *Logger) Writer() io.Writer {
+	return logWriter{l: l}
 }

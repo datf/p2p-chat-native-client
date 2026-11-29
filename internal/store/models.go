@@ -75,6 +75,8 @@ type MessageItem struct {
 	TotalChunks    int
 	Progress       float64
 	Verified       bool
+	LocalPath      string
+	DownloadError  string
 	Data           []byte
 }
 

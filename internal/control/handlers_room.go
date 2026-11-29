@@ -209,7 +209,7 @@ func (s *Server) handleShareFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	const maxSize = 10 * 1024 * 1024
+	const maxSize = 128 * 1024 * 1024
 	data, err := buildAttachmentPayload(body.DataB64, body.SizeBytes, body.SeedByte, maxSize)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
