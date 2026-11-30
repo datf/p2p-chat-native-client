@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	fyne.io/fyne/v2 v2.8.3
 	github.com/coder/websocket v1.8.15
-	github.com/datf/cotilla-protocol v0.0.1
+	github.com/datf/cotilla-protocol v0.0.2
 	github.com/gen2brain/malgo v0.11.24
 	github.com/pion/mediadevices v0.10.0
 	github.com/pion/webrtc/v4 v4.2.29
