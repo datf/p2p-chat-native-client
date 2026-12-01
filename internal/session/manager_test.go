@@ -130,6 +130,18 @@ func startTestGatewayHub(t *testing.T) *testGatewayHub {
 		if err := json.Unmarshal(raw, &reg); err != nil || reg.Type != "register" || reg.Peer == "" {
 			return
 		}
+		if !cot.Verify(reg.Peer, cot.CanonicalSignalingMsg("register", reg.Peer, "", "", reg.Timestamp), reg.Signature) {
+			return
+		}
+		handshakeOK := false
+		defer func() {
+			if !handshakeOK {
+				pion.ClosePeer(reg.Peer)
+			}
+		}()
+		if pion.HasActiveOrPending(reg.Peer) {
+			pion.ClosePeer(reg.Peer)
+		}
 		offerSDP, err := pion.CreateOffer(reg.Peer)
 		if err != nil {
 			return
@@ -147,12 +159,16 @@ func startTestGatewayHub(t *testing.T) *testGatewayHub {
 			return
 		}
 		var ans wsMsg
-		if err := json.Unmarshal(ansRaw, &ans); err != nil || ans.Type != "answer" {
+		if err := json.Unmarshal(ansRaw, &ans); err != nil || ans.Type != "answer" || ans.Peer != reg.Peer || ans.Target != id.Address() {
+			return
+		}
+		if !cot.Verify(ans.Peer, cot.CanonicalSignalingMsg("answer", ans.Peer, ans.Target, ans.SDP, ans.Timestamp), ans.Signature) {
 			return
 		}
 		if err := pion.AcceptAnswer(reg.Peer, ans.SDP); err != nil {
 			return
 		}
+		handshakeOK = true
 		okBytes, _ := json.Marshal(wsMsg{Type: "ok", Peer: id.Address()})
 		_ = conn.Write(ctx, websocket.MessageText, okBytes)
 	})

@@ -27,7 +27,7 @@ test-short:
 	$(GO) test -short -count=1 ./...
 
 race:
-	$(GO) test -race -short -count=1 ./internal/session ./internal/store ./internal/debuglog ./internal/media ./internal/control
+	$(GO) test -race -count=1 ./internal/session ./internal/store ./internal/debuglog ./internal/media ./internal/control
 
 vet:
 	$(GO) vet ./...
