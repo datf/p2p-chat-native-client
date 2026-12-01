@@ -2,10 +2,15 @@ package session
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
@@ -171,6 +176,7 @@ func (m *Manager) hasGatewayConn() bool {
 func (m *Manager) connectSignaling(ctx context.Context) error {
 	m.mu.RLock()
 	wsURL := m.signalingURL
+	ua := m.userAgent
 	id := m.id
 	tr := m.pion
 	node := m.node
@@ -179,13 +185,16 @@ func (m *Manager) connectSignaling(ctx context.Context) error {
 	if wsURL == "" || id == nil || tr == nil || node == nil {
 		return nil
 	}
+	if ua == "" {
+		ua = FormatUserAgent(AppVersion)
+	}
 	_ = m.state.StatusText.Set("Connecting to signaling gateway...")
-	m.dbg.Log(debuglog.ProtoSignaling, debuglog.DirOut, "self", "gateway", "ws", "dialing "+wsURL, "")
+	m.dbg.Log(debuglog.ProtoSignaling, debuglog.DirOut, "self", "gateway", "ws", "dialing "+wsURL+" ("+ua+")", "")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	serverAddr, err := cotillartc.DialSignalingWS(dialCtx, wsURL, id, tr, node)
+	serverAddr, err := dialSignalingWS(dialCtx, wsURL, ua, id, tr, node)
 	if err != nil {
 		m.dbg.Log(debuglog.ProtoSignaling, debuglog.DirInternal, "self", "gateway", "error", fmt.Sprintf("signaling handshake failed: %v", err), "")
 		_ = m.state.StatusText.Set("Signaling offline — retrying...")
@@ -197,6 +206,109 @@ func (m *Manager) connectSignaling(ctx context.Context) error {
 	_ = m.state.StatusText.Set("Connected to mesh")
 	node.QueryPeers()
 	return nil
+}
+
+type wsSignalingHandshakeMsg struct {
+	Type      string `json:"type"`
+	Peer      string `json:"peer"`
+	Target    string `json:"target,omitempty"`
+	SDP       string `json:"sdp,omitempty"`
+	Timestamp int64  `json:"timestamp,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// dialSignalingWS executes the authenticated 1:1 WebRTC DataChannel handshake over /ws
+// while sending the configured Cotilla client User-Agent HTTP header.
+func dialSignalingWS(ctx context.Context, wsURL, userAgent string, id *cot.Identity, tr *cotillartc.PionTransport, node *cot.Node) (string, error) {
+	opts := &websocket.DialOptions{}
+	if userAgent != "" {
+		opts.HTTPHeader = http.Header{"User-Agent": []string{userAgent}}
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, opts)
+	if err != nil {
+		return "", fmt.Errorf("signaling websocket dial %s: %w", wsURL, err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	conn.SetReadLimit(1 << 20)
+	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	now := time.Now().UnixMilli()
+	regSig := hex.EncodeToString(id.Sign(cot.CanonicalSignalingMsg("register", id.Address(), "", "", now)))
+	rawReg, _ := json.Marshal(wsSignalingHandshakeMsg{
+		Type:      "register",
+		Peer:      id.Address(),
+		Timestamp: now,
+		Signature: regSig,
+	})
+	if err := conn.Write(wctx, websocket.MessageText, rawReg); err != nil {
+		return "", fmt.Errorf("signaling write register: %w", err)
+	}
+
+	_, rawOffer, err := conn.Read(wctx)
+	if err != nil {
+		return "", fmt.Errorf("signaling read offer: %w", err)
+	}
+	var offerMsg wsSignalingHandshakeMsg
+	if err := json.Unmarshal(rawOffer, &offerMsg); err != nil {
+		return "", fmt.Errorf("signaling unmarshal offer: %w", err)
+	}
+	if offerMsg.Type == "error" {
+		return "", fmt.Errorf("signaling server error: %s", offerMsg.Error)
+	}
+	if offerMsg.Type != "offer" || offerMsg.Peer == "" || offerMsg.SDP == "" {
+		return "", fmt.Errorf("signaling unexpected message type %q, want offer", offerMsg.Type)
+	}
+	if offerMsg.Target != id.Address() {
+		return "", fmt.Errorf("signaling offer target %s does not match client %s", offerMsg.Target, id.Address())
+	}
+	canonicalOffer := cot.CanonicalSignalingMsg("offer", offerMsg.Peer, offerMsg.Target, offerMsg.SDP, offerMsg.Timestamp)
+	if !cot.Verify(offerMsg.Peer, canonicalOffer, offerMsg.Signature) {
+		return "", errors.New("signaling invalid signature on server offer")
+	}
+
+	serverAddr := offerMsg.Peer
+	if node != nil {
+		node.AddGatewayPeer(serverAddr)
+	}
+
+	answerSDP, err := tr.AcceptOffer(serverAddr, offerMsg.SDP)
+	if err != nil {
+		return "", fmt.Errorf("signaling accept server offer: %w", err)
+	}
+
+	ansNow := time.Now().UnixMilli()
+	ansSig := hex.EncodeToString(id.Sign(cot.CanonicalSignalingMsg("answer", id.Address(), serverAddr, answerSDP, ansNow)))
+	rawAns, _ := json.Marshal(wsSignalingHandshakeMsg{
+		Type:      "answer",
+		Peer:      id.Address(),
+		Target:    serverAddr,
+		SDP:       answerSDP,
+		Timestamp: ansNow,
+		Signature: ansSig,
+	})
+	if err := conn.Write(wctx, websocket.MessageText, rawAns); err != nil {
+		return "", fmt.Errorf("signaling write answer: %w", err)
+	}
+
+	conn.SetReadLimit(4096)
+	_, _, _ = conn.Read(wctx)
+
+	openDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(openDeadline) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		for _, p := range tr.Peers() {
+			if p == serverAddr {
+				return serverAddr, nil
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return "", fmt.Errorf("signaling timeout waiting for DataChannel to %s", serverAddr)
 }
 
 func (m *Manager) requestGatewayReconnect() {

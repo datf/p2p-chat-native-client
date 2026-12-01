@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	fyne.io/fyne/v2 v2.8.3
+	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4
 	github.com/coder/websocket v1.8.15
 	github.com/datf/cotilla-protocol v0.0.2
 	github.com/gen2brain/malgo v0.11.24
@@ -13,7 +14,6 @@ require (
 )
 
 require (
-	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4 // indirect
 	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/FyshOS/fancyfs v0.0.1 // indirect
 	github.com/anthonynsimon/bild v0.14.0 // indirect

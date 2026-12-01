@@ -1,6 +1,10 @@
 GO ?= go
 FYNE ?= $(shell command -v fyne 2>/dev/null || echo $(shell $(GO) env GOPATH)/bin/fyne)
-VERSION ?= dev
+VERSION ?= $(shell grep -m1 '^Version' FyneApp.toml 2>/dev/null | cut -d'"' -f2)
+ifeq ($(strip $(VERSION)),)
+VERSION := dev
+endif
+LDFLAGS := -X github.com/datf/p2p-chat-native-client/internal/session.AppVersion=$(VERSION)
 APP_BUILD ?= 1
 TARGET_GOOS ?= $(shell $(GO) env GOOS)
 TARGET_GOARCH ?= $(shell $(GO) env GOARCH)
@@ -11,10 +15,10 @@ RELEASE_DIST := dist/release
 all: build build-headless test-short
 
 build:
-	CGO_ENABLED=1 $(GO) build -trimpath -o p2p-chat-native-client .
+	CGO_ENABLED=1 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o p2p-chat-native-client .
 
 build-headless:
-	CGO_ENABLED=0 $(GO) build -trimpath -o p2p-chat-native-client-headless ./cmd/headless
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o p2p-chat-native-client-headless ./cmd/headless
 
 test:
 	$(GO) test -count=1 ./...

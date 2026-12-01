@@ -29,12 +29,14 @@ type SettingsCallbacks struct {
 	OnAudioOutputChanged   func(deviceID string)
 	OnVideoInputChanged    func(deviceID string)
 	OnNotificationsChanged func(enabled bool)
+	OnTrayChanged          func(enabled bool)
 }
 
 // SettingsOptions passes current persisted UI flags into the Settings dialog.
 type SettingsOptions struct {
 	DarkMode             bool
 	NotificationsEnabled bool
+	TrayEnabled          bool
 	Mobile               bool
 	STUNURLs             []string
 }
@@ -253,12 +255,22 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		})
 		notifCheck.SetChecked(opts.NotificationsEnabled)
 
-		return container.NewVScroll(widget.NewForm(
+		items := []*widget.FormItem{
 			widget.NewFormItem("Signaling Gateway", sigEntry),
 			widget.NewFormItem("STUN / ICE Servers", stunEntry),
 			widget.NewFormItem("Theme", themeSelect),
 			widget.NewFormItem("Notifications", notifCheck),
-		))
+		}
+		if !opts.Mobile {
+			trayCheck := widget.NewCheck("Keep running in system tray when closing window", func(checked bool) {
+				if cb.OnTrayChanged != nil {
+					cb.OnTrayChanged(checked)
+				}
+			})
+			trayCheck.SetChecked(opts.TrayEnabled)
+			items = append(items, widget.NewFormItem("System Tray", trayCheck))
+		}
+		return container.NewVScroll(widget.NewForm(items...))
 	}
 
 	buildAboutView := func() fyne.CanvasObject {
@@ -485,6 +497,9 @@ func formatAppAbout() string {
 		id = "net.datf.cotilla"
 	}
 	ver := m.Version
+	if ver == "" || ver == "0.0.1" {
+		ver = session.AppVersion
+	}
 	if ver == "" {
 		ver = "dev"
 	}

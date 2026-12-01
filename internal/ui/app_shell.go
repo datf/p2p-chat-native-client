@@ -15,7 +15,6 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
@@ -35,11 +34,15 @@ const (
 	prefVideoInputKey    = "cotilla.video.input"
 	prefSTUNURLsKey      = "cotilla.ice.stun_urls"
 	prefNotificationsKey = "cotilla.notifications.enabled"
+	prefTrayEnabledKey   = "cotilla.tray.enabled"
 )
 
 // AppShellOptions configures optional runtime UI modes.
 type AppShellOptions struct {
 	ForceMobile bool
+	EnableTray  bool
+	Tray        TrayController
+	OnQuit      func()
 }
 
 // AppShell is the top-level Fyne v2.8 UI controller wiring store.AppState and session.Manager
@@ -61,6 +64,11 @@ type AppShell struct {
 	workspaceBox         *fyne.Container
 	mainArea             *fyne.Container
 	isMobile             bool
+	enableTray           bool
+	trayActive           bool
+	tray                 TrayController
+	onQuit               func()
+	quitOnce             sync.Once
 	mobileCallFocused    bool
 	darkMode             bool
 	notificationsEnabled bool
@@ -124,6 +132,10 @@ func NewAppShell(app fyne.App, win fyne.Window, state *store.AppState, mgr *sess
 // NewAppShellWithOptions initializes the UI shell with explicit layout/runtime options.
 func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState, mgr *session.Manager, med *media.Manager, opts AppShellOptions) *AppShell {
 	mobile := opts.ForceMobile || fyne.CurrentDevice().IsMobile()
+	trayCtrl := opts.Tray
+	if trayCtrl == nil {
+		trayCtrl = newDefaultTrayController(app)
+	}
 	sh := &AppShell{
 		App:                  app,
 		Win:                  win,
@@ -131,6 +143,9 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 		Manager:              mgr,
 		Media:                med,
 		isMobile:             mobile,
+		enableTray:           opts.EnableTray,
+		tray:                 trayCtrl,
+		onQuit:               opts.OnQuit,
 		darkMode:             true,
 		notificationsEnabled: true,
 	}
@@ -138,7 +153,10 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 	sh.applyTheme()
 	sh.buildViews()
 	sh.bindState()
-	sh.setupSystemTray()
+	win.SetOnClosed(func() {
+		sh.quitApp()
+	})
+	sh.applyTrayBehavior()
 	sh.setupBackNavigation()
 	win.SetContent(sh.rootStack)
 	return sh
@@ -148,6 +166,9 @@ func (s *AppShell) loadPreferences() {
 	prefs := s.App.Preferences()
 	s.darkMode = prefs.BoolWithFallback(prefDarkThemeKey, true)
 	s.notificationsEnabled = prefs.BoolWithFallback(prefNotificationsKey, true)
+	if !s.enableTray {
+		s.enableTray = prefs.BoolWithFallback(prefTrayEnabledKey, false)
+	}
 
 	if savedSig := prefs.StringWithFallback(prefSignalingKey, ""); savedSig != "" && s.Manager.SignalingURL() == session.DefaultSignalingURL {
 		s.Manager.SetSignalingURL(savedSig)
@@ -204,12 +225,38 @@ func (s *AppShell) applyTheme() {
 	}
 }
 
-func (s *AppShell) setupSystemTray() {
-	if s.isMobile {
+func (s *AppShell) quitApp() {
+	s.quitOnce.Do(func() {
+		if s.trayActive && s.tray != nil {
+			s.tray.Remove()
+			s.trayActive = false
+		}
+		if s.Manager != nil {
+			s.Manager.Close()
+		}
+		if s.onQuit != nil {
+			s.onQuit()
+			return
+		}
+		if s.App != nil {
+			s.App.Quit()
+		}
+	})
+}
+
+func (s *AppShell) applyTrayBehavior() {
+	if s.isMobile || s.Win == nil {
 		return
 	}
-	deskApp, ok := s.App.(desktop.App)
-	if !ok {
+	if !s.enableTray {
+		s.Win.SetCloseIntercept(nil)
+		if s.trayActive && s.tray != nil {
+			s.tray.Remove()
+			s.trayActive = false
+		}
+		return
+	}
+	if s.tray == nil {
 		return
 	}
 	menu := fyne.NewMenu("Cotilla",
@@ -220,8 +267,16 @@ func (s *AppShell) setupSystemTray() {
 		fyne.NewMenuItem("Toggle Mic", func() {
 			_ = s.Manager.ToggleMic()
 		}),
+		fyne.NewMenuItemSeparator(),
+		fyne.NewMenuItem("Quit", func() {
+			s.quitApp()
+		}),
 	)
-	deskApp.SetSystemTrayMenu(menu)
+	s.tray.Show(menu)
+	s.trayActive = true
+	s.Win.SetCloseIntercept(func() {
+		s.Win.Hide()
+	})
 }
 
 func (s *AppShell) setupBackNavigation() {
@@ -582,6 +637,7 @@ func (s *AppShell) openSettings() {
 	ShowSettingsDialog(s.Win, s.Manager, s.Media, SettingsOptions{
 		DarkMode:             s.darkMode,
 		NotificationsEnabled: s.notificationsEnabled,
+		TrayEnabled:          s.enableTray,
 		Mobile:               s.isMobile,
 		STUNURLs:             s.stunURLs,
 	}, SettingsCallbacks{
@@ -621,6 +677,11 @@ func (s *AppShell) openSettings() {
 		OnNotificationsChanged: func(enabled bool) {
 			s.notificationsEnabled = enabled
 			s.App.Preferences().SetBool(prefNotificationsKey, enabled)
+		},
+		OnTrayChanged: func(enabled bool) {
+			s.enableTray = enabled
+			s.App.Preferences().SetBool(prefTrayEnabledKey, enabled)
+			s.applyTrayBehavior()
 		},
 	})
 }

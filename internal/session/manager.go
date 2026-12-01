@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +72,23 @@ type Manager struct {
 	callStarted  time.Time
 	activeCallID string
 	activeCallDM bool
+	userAgent    string
+}
+
+// AppVersion is the client version used in the outbound User-Agent header.
+// Set automatically by Makefile (-ldflags) or fyne package metadata.
+var AppVersion = "dev"
+
+// FormatUserAgent builds the Cotilla client User-Agent string (e.g. "cotilla-client-go/0.1.0").
+func FormatUserAgent(version string) string {
+	v := strings.TrimSpace(strings.TrimPrefix(version, "v"))
+	if v == "" {
+		v = strings.TrimSpace(strings.TrimPrefix(AppVersion, "v"))
+	}
+	if v == "" {
+		v = "dev"
+	}
+	return "cotilla-client-go/" + v
 }
 
 // NewManager creates a protocol session manager bound to state, debug logger, and media manager.
@@ -86,6 +104,7 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		dbg:             dbg,
 		med:             med,
 		signalingURL:    DefaultSignalingURL,
+		userAgent:       FormatUserAgent(AppVersion),
 		cfg:             cot.DefaultConfig(),
 		dmByPeer:        make(map[string]dmEntry),
 		dmPeerByRoom:    make(map[string]string),
@@ -94,6 +113,27 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		attachmentPaths: make(map[string]string),
 		callFrames:      make(map[string][]store.ReceivedCallFrame),
 	}
+}
+
+// SetUserAgent overrides the User-Agent header sent on outbound signaling handshakes.
+func (m *Manager) SetUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return
+	}
+	m.mu.Lock()
+	m.userAgent = ua
+	m.mu.Unlock()
+}
+
+// UserAgent returns the configured User-Agent string.
+func (m *Manager) UserAgent() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.userAgent == "" {
+		return FormatUserAgent(AppVersion)
+	}
+	return m.userAgent
 }
 
 // SetSignalingURL configures the 1:1 /ws signaling gateway URL.

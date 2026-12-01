@@ -23,6 +23,7 @@ func main() {
 	debugMode := flag.Bool("debug", false, "Open the live Cotilla protocol inspector window")
 	syntheticMedia := flag.Bool("synthetic", false, "Use synthetic media generators instead of OS audio/video hardware")
 	mobileMode := flag.Bool("mobile", false, "Simulate mobile responsive layout on desktop")
+	enableTray := flag.Bool("tray", false, "Enable desktop system tray icon")
 	pprofAddr := flag.String("pprof", "", "Optional pprof listen address (e.g. 127.0.0.1:6060)")
 	controlAddr := flag.String("control", "", "Optional HTTP control API listen address (e.g. 127.0.0.1:18090)")
 	clientName := flag.String("name", "fyne-desktop", "Client name reported by the control API")
@@ -43,6 +44,7 @@ func main() {
 		title = "Cotilla"
 	}
 	win := a.NewWindow(title)
+	win.SetMaster()
 	if *mobileMode {
 		win.Resize(fyne.NewSize(420, 780))
 	} else {
@@ -56,12 +58,16 @@ func main() {
 	}
 	med := media.NewManager(*syntheticMedia)
 	mgr := session.NewManager(state, dbg, med)
+	if ver := a.Metadata().Version; ver != "" && ver != "0.0.1" {
+		mgr.SetUserAgent(session.FormatUserAgent(ver))
+	}
 	if *signalingURL != "" {
 		mgr.SetSignalingURL(*signalingURL)
 	}
 
 	shell := ui.NewAppShellWithOptions(a, win, state, mgr, med, ui.AppShellOptions{
 		ForceMobile: *mobileMode,
+		EnableTray:  *enableTray,
 	})
 
 	if *controlAddr != "" {
@@ -79,8 +85,5 @@ func main() {
 		dbgWin.Show()
 	}
 
-	win.SetOnClosed(func() {
-		mgr.Close()
-	})
 	win.ShowAndRun()
 }
