@@ -20,6 +20,12 @@ import (
 
 const DefaultSignalingURL = "ws://localhost:8080/ws"
 
+// DefaultSTUNURLs are the public STUN servers enabled out-of-the-box for WAN/NAT traversal.
+var DefaultSTUNURLs = []string{
+	"stun:stun.l.google.com:19302",
+	"stun:stun.cloudflare.com:3478",
+}
+
 type dmEntry struct {
 	PeerAddr string
 	RoomID   string
@@ -104,6 +110,7 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		dbg:             dbg,
 		med:             med,
 		signalingURL:    DefaultSignalingURL,
+		stunURLs:        append([]string(nil), DefaultSTUNURLs...),
 		userAgent:       FormatUserAgent(AppVersion),
 		cfg:             cot.DefaultConfig(),
 		dmByPeer:        make(map[string]dmEntry),

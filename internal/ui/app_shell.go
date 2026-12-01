@@ -178,6 +178,8 @@ func (s *AppShell) loadPreferences() {
 			s.stunURLs = parsed
 			s.Manager.SetSTUNURLs(parsed)
 		}
+	} else {
+		s.stunURLs = append([]string(nil), session.DefaultSTUNURLs...)
 	}
 	if s.Media != nil {
 		if inID := prefs.StringWithFallback(prefAudioInputKey, "default"); inID != "" {

@@ -64,7 +64,7 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 
 	stunEntry := widget.NewEntry()
 	stunEntry.SetText(strings.Join(opts.STUNURLs, ", "))
-	stunEntry.SetPlaceHolder("stun:stun.l.google.com:19302")
+	stunEntry.SetPlaceHolder("stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478")
 
 	seedEntry := widget.NewPasswordEntry()
 	seedEntry.SetText(mgr.IdentitySeedHex())
