@@ -157,6 +157,17 @@ func (t *loggingTransport) HasActiveOrPending(addr string) bool {
 	return inner.HasActiveOrPending(addr)
 }
 
+func (t *loggingTransport) PendingLocalOffer(addr string) string {
+	inner := t.getInner()
+	if inner == nil {
+		return ""
+	}
+	if p, ok := any(inner).(interface{ PendingLocalOffer(string) string }); ok {
+		return p.PendingLocalOffer(addr)
+	}
+	return ""
+}
+
 func (m *Manager) hasGatewayConn() bool {
 	m.mu.RLock()
 	node := m.node
