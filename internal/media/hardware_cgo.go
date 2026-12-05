@@ -187,20 +187,6 @@ func hwStartCamera(deviceID string, stopCh <-chan struct{}, onImg func(image.Ima
 	return runVideoStreamLoop(stream, stopCh, onImg)
 }
 
-func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
-	stream, err := mediadevices.GetDisplayMedia(mediadevices.MediaStreamConstraints{
-		Video: func(c *mediadevices.MediaTrackConstraints) {
-			c.Width = prop.Int(640)
-			c.Height = prop.Int(400)
-			c.FrameRate = prop.Float(10)
-		},
-	})
-	if err != nil {
-		return err
-	}
-	return runVideoStreamLoop(stream, stopCh, onImg)
-}
-
 func runVideoStreamLoop(stream mediadevices.MediaStream, stopCh <-chan struct{}, onImg func(image.Image)) error {
 	tracks := stream.GetVideoTracks()
 	if len(tracks) == 0 {

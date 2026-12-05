@@ -1,6 +1,7 @@
 package media
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
@@ -51,6 +52,9 @@ type Manager struct {
 	videoTestActive bool
 	videoTestStop   chan struct{}
 }
+
+// ErrScreenShareCancelled is returned when the user dismisses the OS screen picker.
+var ErrScreenShareCancelled = errors.New("screen capture request was cancelled")
 
 // NewManager constructs a Manager. When synthetic is true, PureGoCodec and synthetic generators
 // are used (safe for headless/CI). When false, native Opus/VP8 codecs and OS hardware are used.
@@ -406,6 +410,10 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 		})
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, ErrScreenShareCancelled) {
+			m.StopScreenShare()
+			return err
 		}
 		log.Printf("[media] hardware screen share unavailable (%v), using synthetic fallback", err)
 	}

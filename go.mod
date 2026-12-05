@@ -11,6 +11,7 @@ require (
 	github.com/pion/mediadevices v0.10.1
 	github.com/pion/webrtc/v4 v4.2.29
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
+	go2tv.app/screencast v0.0.0-20261123205050-47159f14a4b5
 )
 
 require (
