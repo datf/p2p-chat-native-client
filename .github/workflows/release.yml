@@ -59,7 +59,7 @@ jobs:
           brew install pkg-config opus libvpx dylibbundler
           pkg-config --cflags --libs opus vpx
 
-      - name: Install Windows UCRT64 opus & libvpx
+      - name: Install Windows UCRT64 opus, libvpx & cppwinrt
         id: msys2
         if: matrix.goos == 'windows'
         uses: msys2/setup-msys2@v2
@@ -68,6 +68,7 @@ jobs:
           update: false
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cppwinrt
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-libvpx
@@ -95,6 +96,8 @@ jobs:
         env:
           VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
           APP_BUILD: ${{ github.run_number }}
+          CGO_CFLAGS_ALLOW: ${{ matrix.goos == 'linux' && '-fno-strict-overflow' || '' }}
+          CGO_LDFLAGS_ALLOW: ${{ matrix.goos == 'windows' && '-l:lib(stdc\+\+|winpthread)\.a' || '' }}
         run: |
           make release-package \
             VERSION="${VERSION}" \
