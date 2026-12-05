@@ -21,18 +21,19 @@ build-headless:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o p2p-chat-native-client-headless ./cmd/headless
 
 test:
-	go env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
+	$(GO) env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
 	$(GO) test -count=1 ./...
 
 test-short:
-	go env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
+	$(GO) env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
 	$(GO) test -short -count=1 ./...
 
 race:
-	go env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
+	$(GO) env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
 	$(GO) test -race -count=1 ./internal/session ./internal/store ./internal/debuglog ./internal/media ./internal/control
 
 vet:
+	$(GO) env -w CGO_CFLAGS_ALLOW='-fno-strict-overflow'
 	$(GO) vet ./...
 
 fmt-check:
