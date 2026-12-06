@@ -44,6 +44,7 @@ func (m *Manager) JoinRoomFromLink(raw string) error {
 // and resets store state back to the Welcome screen.
 func (m *Manager) LeaveRoom() error {
 	m.teardownRoomLocked()
+	m.med.ClearPeerGains()
 	m.state.ResetForLeave()
 	return nil
 }
@@ -134,6 +135,7 @@ func (m *Manager) EvictPeer(targetAddr, reason string) error {
 	_ = m.state.ActiveEpoch.Set(int(commit.EpochID))
 	m.state.RemovePeer(targetAddr)
 	m.state.RemoveCallParticipant(targetAddr)
+	m.med.RemovePeerMedia(targetAddr)
 	m.state.AppendSystemMessage("main", fmt.Sprintf("You evicted %s (Epoch %d).", store.ShortAddr(targetAddr), commit.EpochID))
 	m.state.PushToast("Evicted "+store.ShortAddr(targetAddr), false)
 	return nil

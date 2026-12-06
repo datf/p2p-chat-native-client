@@ -60,6 +60,9 @@ func NewServer(name, mode string, state *store.AppState, mgr *session.Manager, d
 	if mode == "" {
 		mode = "headless"
 	}
+	if mgr != nil {
+		mgr.SetRecordCallFrames(true)
+	}
 	return &Server{
 		name:  name,
 		mode:  mode,

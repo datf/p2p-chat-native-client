@@ -247,6 +247,7 @@ func (m *Manager) handleCallPresence(scopeID string, isDM bool, from string, pay
 	}
 	if payload.Action == "leave" {
 		m.state.RemoveCallParticipant(from)
+		m.med.RemovePeerMedia(from)
 		return
 	}
 	m.state.UpsertCallParticipant(store.CallParticipant{
@@ -282,35 +283,43 @@ func (m *Manager) handleCallPeerClosed(scopeID, peerAddr string) {
 		return
 	}
 	m.state.RemoveCallParticipant(peerAddr)
+	m.med.RemovePeerMedia(peerAddr)
 }
 
 func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte) {
-	rec := store.ReceivedCallFrame{
-		ScopeID:    scopeID,
-		From:       fromPeer,
-		MediaKind:  mediaKind,
-		KID:        kid,
-		PayloadB64: base64.StdEncoding.EncodeToString(plaintext),
-		Size:       len(plaintext),
-		Timestamp:  time.Now().UnixMilli(),
+	var activeScope string
+	if m.recordCallFrames.Load() {
+		rec := store.ReceivedCallFrame{
+			ScopeID:    scopeID,
+			From:       fromPeer,
+			MediaKind:  mediaKind,
+			KID:        kid,
+			PayloadB64: base64.StdEncoding.EncodeToString(plaintext),
+			Size:       len(plaintext),
+			Timestamp:  time.Now().UnixMilli(),
+		}
+		m.mu.Lock()
+		if m.callFrames == nil {
+			m.callFrames = make(map[string][]store.ReceivedCallFrame)
+		}
+		buf := append(m.callFrames[scopeID], rec)
+		if len(buf) > maxBufferedCallFrames {
+			buf = buf[len(buf)-maxBufferedCallFrames:]
+		}
+		m.callFrames[scopeID] = buf
+		activeScope = m.activeCallID
+		m.mu.Unlock()
+	} else {
+		m.mu.RLock()
+		activeScope = m.activeCallID
+		m.mu.RUnlock()
 	}
-	m.mu.Lock()
-	if m.callFrames == nil {
-		m.callFrames = make(map[string][]store.ReceivedCallFrame)
-	}
-	buf := append(m.callFrames[scopeID], rec)
-	if len(buf) > maxBufferedCallFrames {
-		buf = buf[len(buf)-maxBufferedCallFrames:]
-	}
-	m.callFrames[scopeID] = buf
-	activeScope := m.activeCallID
-	m.mu.Unlock()
 	if activeScope != scopeID {
 		return
 	}
 	switch mediaKind {
 	case cotillartc.MediaKindAudio:
-		pcm, err := m.med.DecodeAudio(plaintext)
+		pcm, err := m.med.DecodeAudioForPeer(fromPeer, plaintext)
 		speaking := false
 		if err == nil && len(pcm) > 0 {
 			speaking = media.ComputePCMSpeaking(pcm)
@@ -320,7 +329,7 @@ func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, k
 		}
 		m.state.SetCallParticipantSpeaking(fromPeer, speaking)
 	case cotillartc.MediaKindVideo:
-		if img, err := m.med.VideoCodec.DecodeVP8(plaintext); err == nil && img != nil {
+		if img, err := m.med.DecodeVP8ForPeer(fromPeer, plaintext); err == nil && img != nil {
 			m.state.UpdateCallParticipantFrame(fromPeer, img)
 		}
 	}

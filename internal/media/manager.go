@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,8 +31,11 @@ type Manager struct {
 	AudioOutID   string
 	VideoInputID string
 
-	outputMuted bool
-	mutedPeers  map[string]bool
+	outputMuted      bool
+	peerGains        map[string]float64
+	lastNonZeroGains map[string]float64
+
+	videoCfg atomic.Pointer[VideoCaptureConfig]
 
 	micStop    chan struct{}
 	camStop    chan struct{}
@@ -73,15 +77,48 @@ func NewManagerWithCodecs(syntheticCapture, nativeCodecs bool) *Manager {
 		c := PureGoCodec{}
 		ac, vc = c, c
 	}
-	return &Manager{
-		AudioCodec:   ac,
-		VideoCodec:   vc,
-		Synthetic:    syntheticCapture,
-		AudioInputID: "default",
-		AudioOutID:   "default",
-		VideoInputID: "default",
-		mutedPeers:   make(map[string]bool),
+	m := &Manager{
+		AudioCodec:       ac,
+		VideoCodec:       vc,
+		Synthetic:        syntheticCapture,
+		AudioInputID:     "default",
+		AudioOutID:       "default",
+		VideoInputID:     "default",
+		peerGains:        make(map[string]float64),
+		lastNonZeroGains: make(map[string]float64),
 	}
+	defCfg := DefaultVideoCaptureConfig()
+	m.videoCfg.Store(&defCfg)
+	return m
+}
+
+// VideoCaptureConfig returns the current webcam & screen-share resolution/FPS configuration.
+func (m *Manager) VideoCaptureConfig() VideoCaptureConfig {
+	if p := m.videoCfg.Load(); p != nil {
+		return *p
+	}
+	return DefaultVideoCaptureConfig()
+}
+
+// SetVideoCaptureConfig updates webcam and screen-share resolution/FPS settings.
+// Screen-share caps take effect on the next captured frame without reopening the OS picker;
+// webcam changes hot-restart an active camera capture.
+func (m *Manager) SetVideoCaptureConfig(cfg VideoCaptureConfig) error {
+	next := cfg.Sanitize()
+	prev := m.VideoCaptureConfig()
+	m.videoCfg.Store(&next)
+
+	camChanged := prev.CamWidth != next.CamWidth || prev.CamHeight != next.CamHeight || prev.CamFPS != next.CamFPS
+	m.mu.RLock()
+	active := m.camActive
+	cb := m.camCallback
+	m.mu.RUnlock()
+
+	if camChanged && active {
+		m.StopCamera()
+		return m.StartCamera(cb)
+	}
+	return nil
 }
 
 // RequestKeyFrame instructs the active video encoder (if supported) to emit an
@@ -93,6 +130,16 @@ func (m *Manager) RequestKeyFrame() {
 	if kf, ok := vc.(interface{ RequestKeyFrame() }); ok {
 		kf.RequestKeyFrame()
 	}
+}
+
+func (m *Manager) hasPendingScreenKeyFrame() bool {
+	m.mu.RLock()
+	vc := m.VideoCodec
+	m.mu.RUnlock()
+	if kf, ok := vc.(interface{ HasPendingScreenKeyFrame() bool }); ok {
+		return kf.HasPendingScreenKeyFrame()
+	}
+	return false
 }
 
 // AudioInputs returns selectable microphone devices.
@@ -178,6 +225,7 @@ func (m *Manager) SetAudioOutputDevice(id string) error {
 		if !syn {
 			if np, err := newAudioPlayer(id); err == nil {
 				m.mu.Lock()
+				m.seedPlayerLocked(np)
 				m.callPlayer = np
 				m.mu.Unlock()
 			}
@@ -219,7 +267,11 @@ func (m *Manager) SetVideoInputDevice(id string) error {
 func (m *Manager) SetOutputMuted(muted bool) {
 	m.mu.Lock()
 	m.outputMuted = muted
+	p := m.callPlayer
 	m.mu.Unlock()
+	if p != nil {
+		p.SetOutputMuted(muted)
+	}
 }
 
 // IsOutputMuted reports whether call speaker output is muted.
@@ -229,34 +281,140 @@ func (m *Manager) IsOutputMuted() bool {
 	return m.outputMuted
 }
 
+// GetPeerGain returns the configured gain [0.0..2.0] for peerID (default 1.0).
+func (m *Manager) GetPeerGain(peerID string) float64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if g, ok := m.peerGains[peerID]; ok {
+		return g
+	}
+	return 1.0
+}
+
+// SetPeerGain sets a peer's playback gain clamped to [0.0..2.0] and updates any live mixer track.
+func (m *Manager) SetPeerGain(peerID string, gain float64) {
+	clamped := clampGain(gain)
+	m.mu.Lock()
+	if m.peerGains == nil {
+		m.peerGains = make(map[string]float64)
+	}
+	if m.lastNonZeroGains == nil {
+		m.lastNonZeroGains = make(map[string]float64)
+	}
+	m.peerGains[peerID] = clamped
+	if clamped > 0 {
+		m.lastNonZeroGains[peerID] = clamped
+	}
+	p := m.callPlayer
+	m.mu.Unlock()
+	if p != nil {
+		p.SetPeerGain(peerID, clamped)
+	}
+}
+
+// TogglePeerMute toggles peerID between 0.0 and its last non-zero gain (fallback 1.0).
+func (m *Manager) TogglePeerMute(peerID string) float64 {
+	m.mu.Lock()
+	if m.peerGains == nil {
+		m.peerGains = make(map[string]float64)
+	}
+	if m.lastNonZeroGains == nil {
+		m.lastNonZeroGains = make(map[string]float64)
+	}
+	cur, ok := m.peerGains[peerID]
+	if !ok {
+		cur = 1.0
+	}
+	var next float64
+	if cur > 0 {
+		m.lastNonZeroGains[peerID] = cur
+		next = 0
+	} else {
+		next = m.lastNonZeroGains[peerID]
+		if next <= 0 {
+			next = 1.0
+		}
+	}
+	m.peerGains[peerID] = next
+	p := m.callPlayer
+	m.mu.Unlock()
+	if p != nil {
+		p.SetPeerGain(peerID, next)
+	}
+	return next
+}
+
+// ResetPeerGain resets peerID's playback gain to 1.0 (100%).
+func (m *Manager) ResetPeerGain(peerID string) {
+	m.SetPeerGain(peerID, 1.0)
+}
+
+// ClearPeerGains resets all stored per-peer gain overrides (called on room leave).
+func (m *Manager) ClearPeerGains() {
+	m.mu.Lock()
+	clear(m.peerGains)
+	clear(m.lastNonZeroGains)
+	m.mu.Unlock()
+}
+
 // SetPeerMuted mutes or unmutes audio playback for a specific peer address.
 func (m *Manager) SetPeerMuted(peerID string, muted bool) {
-	m.mu.Lock()
-	if m.mutedPeers == nil {
-		m.mutedPeers = make(map[string]bool)
-	}
 	if muted {
-		m.mutedPeers[peerID] = true
-	} else {
-		delete(m.mutedPeers, peerID)
+		if m.GetPeerGain(peerID) > 0 {
+			m.TogglePeerMute(peerID)
+		}
+		return
 	}
-	m.mu.Unlock()
+	if m.GetPeerGain(peerID) == 0 {
+		m.TogglePeerMute(peerID)
+	}
 }
 
 // IsPeerMuted reports whether audio from peerID is locally muted.
 func (m *Manager) IsPeerMuted(peerID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.mutedPeers[peerID]
+	return m.GetPeerGain(peerID) == 0
 }
 
-// PlayAudio writes decoded 48kHz mono S16LE PCM to the active audio output device.
+// RemovePeerMedia tears down per-peer mixer tracks and Opus/VP8 decoders when a peer leaves a call.
+func (m *Manager) RemovePeerMedia(peerID string) {
+	if peerID == "" {
+		return
+	}
+	m.mu.RLock()
+	p := m.callPlayer
+	ac := m.AudioCodec
+	vc := m.VideoCodec
+	m.mu.RUnlock()
+
+	if p != nil {
+		p.RemovePeer(peerID)
+	}
+	if d, ok := ac.(interface{ RemovePeerDecoder(string) }); ok {
+		d.RemovePeerDecoder(peerID)
+	}
+	if d, ok := vc.(interface{ RemovePeerDecoder(string) }); ok {
+		d.RemovePeerDecoder(peerID)
+	}
+}
+
+func (m *Manager) seedPlayerLocked(p audioPlayer) {
+	p.SetOutputMuted(m.outputMuted)
+	for peerID, g := range m.peerGains {
+		p.SetPeerGain(peerID, g)
+	}
+}
+
+// PlayAudio writes decoded 48kHz mono S16LE PCM to the active multi-peer audio mixer.
 func (m *Manager) PlayAudio(peerID string, pcm []byte) {
 	if len(pcm) == 0 {
 		return
 	}
 	m.mu.Lock()
-	if m.Synthetic || m.outputMuted || m.mutedPeers[peerID] {
+	gain, ok := m.peerGains[peerID]
+	if !ok {
+		gain = 1.0
+	}
+	if m.Synthetic || m.outputMuted || gain == 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -268,11 +426,12 @@ func (m *Manager) PlayAudio(peerID string, pcm []byte) {
 			m.mu.Unlock()
 			return
 		}
+		m.seedPlayerLocked(p)
 		m.callPlayer = p
 		player = p
 	}
 	m.mu.Unlock()
-	_, _ = player.Write(pcm)
+	_ = player.WritePeer(peerID, pcm)
 }
 
 // StopPlayback closes the active call audio output device.
@@ -375,9 +534,28 @@ func (m *Manager) StartCamera(onFrame func(img image.Image, encoded []byte)) err
 	m.mu.Unlock()
 	m.RequestKeyFrame()
 
+	cfg := m.VideoCaptureConfig()
 	if !syn {
-		err := hwStartCamera(devID, stopCh, func(img image.Image) {
-			enc, encErr := codec.EncodeImage(img)
+		var lastSent time.Time
+		capEnc, hasCapEnc := codec.(interface {
+			EncodeImageWithCap(img image.Image, maxW, maxH, fps int, isScreen bool) ([]byte, error)
+		})
+		err := hwStartCamera(devID, cfg, stopCh, func(img image.Image) {
+			curCfg := m.VideoCaptureConfig()
+			minInterval := time.Second / time.Duration(max(curCfg.CamFPS, 1))
+			now := time.Now()
+			if !lastSent.IsZero() && now.Sub(lastSent) < minInterval {
+				return
+			}
+			lastSent = now
+
+			var enc []byte
+			var encErr error
+			if hasCapEnc {
+				enc, encErr = capEnc.EncodeImageWithCap(img, curCfg.CamWidth, curCfg.CamHeight, curCfg.CamFPS, false)
+			} else {
+				enc, encErr = codec.EncodeImage(img)
+			}
 			if encErr == nil && len(enc) > 0 && onFrame != nil {
 				onFrame(img, enc)
 			}
@@ -405,7 +583,8 @@ func (m *Manager) StopCamera() {
 	m.mu.Unlock()
 }
 
-// StartScreenShare begins capturing screen frames.
+// StartScreenShare begins capturing screen frames using fused C BGRA->I420 encoding and
+// a compact ping-pong local preview buffer.
 func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)) error {
 	m.mu.Lock()
 	if m.scrActive {
@@ -421,11 +600,36 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 	m.RequestKeyFrame()
 
 	if !syn {
-		err := hwStartScreen(stopCh, func(img image.Image) {
-			enc, encErr := codec.EncodeImage(img)
-			if encErr == nil && len(enc) > 0 && onFrame != nil {
-				onFrame(img, enc)
+		bgraEnc, hasBGRA := codec.(interface {
+			EncodeBGRA(bgra []byte, srcW, srcH, maxW, maxH, fps int) ([]byte, error)
+		})
+		var previewBufs [2]*image.RGBA
+		previewIdx := 0
+
+		err := hwStartScreen(stopCh, m.VideoCaptureConfig, m.hasPendingScreenKeyFrame, func(bgra []byte, srcW, srcH int) {
+			cfg := m.VideoCaptureConfig()
+			var enc []byte
+			var encErr error
+			if hasBGRA {
+				enc, encErr = bgraEnc.EncodeBGRA(bgra, srcW, srcH, cfg.ScreenMaxWidth, cfg.ScreenMaxHeight, cfg.ScreenMaxFPS)
+			} else {
+				tmp := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+				ScaleBGRAToRGBA(bgra, srcW, srcH, tmp)
+				enc, encErr = codec.EncodeImage(tmp)
 			}
+			if encErr != nil || len(enc) == 0 || onFrame == nil {
+				return
+			}
+			// Generate a compact local preview (<= 640x360) in a ping-pong buffer to minimize GL upload cost.
+			pw, ph := FitDimensions(srcW, srcH, 640, 360)
+			pbuf := previewBufs[previewIdx]
+			if pbuf == nil || pbuf.Bounds().Dx() != pw || pbuf.Bounds().Dy() != ph {
+				pbuf = image.NewRGBA(image.Rect(0, 0, pw, ph))
+				previewBufs[previewIdx] = pbuf
+			}
+			ScaleBGRAToRGBA(bgra, srcW, srcH, pbuf)
+			previewIdx ^= 1
+			onFrame(pbuf, enc)
 		})
 		if err == nil {
 			return nil
@@ -581,7 +785,7 @@ func (m *Manager) StartVideoTest(onFrame func(image.Image)) error {
 	m.mu.Unlock()
 
 	if !syn {
-		if err := hwStartCamera(devID, stopCh, onFrame); err == nil {
+		if err := hwStartCamera(devID, m.VideoCaptureConfig(), stopCh, onFrame); err == nil {
 			return nil
 		}
 	}
@@ -635,13 +839,39 @@ func (m *Manager) CloseAll() {
 
 // DecodeAudio decodes an inbound Opus frame to 48kHz mono S16LE PCM.
 func (m *Manager) DecodeAudio(opus []byte) ([]byte, error) {
+	return m.DecodeAudioForPeer("", opus)
+}
+
+// DecodeAudioForPeer decodes an inbound Opus frame using an isolated per-peer decoder.
+func (m *Manager) DecodeAudioForPeer(peerID string, opus []byte) ([]byte, error) {
 	m.mu.RLock()
 	codec := m.AudioCodec
 	m.mu.RUnlock()
 	if codec == nil || len(opus) <= len(OpusSilenceFrame) {
 		return nil, nil
 	}
+	if perPeer, ok := codec.(interface {
+		DecodeOpusForPeer(string, []byte) ([]byte, error)
+	}); ok {
+		return perPeer.DecodeOpusForPeer(peerID, opus)
+	}
 	return codec.DecodeOpus(opus)
+}
+
+// DecodeVP8ForPeer decodes an inbound VP8 frame using an isolated per-peer decoder.
+func (m *Manager) DecodeVP8ForPeer(peerID string, data []byte) (image.Image, error) {
+	m.mu.RLock()
+	codec := m.VideoCodec
+	m.mu.RUnlock()
+	if codec == nil || len(data) == 0 {
+		return nil, nil
+	}
+	if perPeer, ok := codec.(interface {
+		DecodeVP8ForPeer(string, []byte) (image.Image, error)
+	}); ok {
+		return perPeer.DecodeVP8ForPeer(peerID, data)
+	}
+	return codec.DecodeVP8(data)
 }
 
 // ComputeSpeaking reports whether an inbound Opus frame carries voice energy above threshold.

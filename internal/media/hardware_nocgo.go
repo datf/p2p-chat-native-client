@@ -11,6 +11,10 @@ var errNoHardware = errors.New("media: hardware capture unavailable in non-CGO b
 
 type audioPlayer interface {
 	Write(pcm []byte) (int, error)
+	WritePeer(peerID string, pcm []byte) error
+	SetPeerGain(peerID string, gain float64)
+	SetOutputMuted(muted bool)
+	RemovePeer(peerID string)
 	Close() error
 }
 
@@ -36,11 +40,11 @@ func hwStartMic(_ string, _ <-chan struct{}, _ func(pcm []byte, rms float64)) er
 	return errNoHardware
 }
 
-func hwStartCamera(_ string, _ <-chan struct{}, _ func(image.Image)) error {
+func hwStartCamera(_ string, _ VideoCaptureConfig, _ <-chan struct{}, _ func(image.Image)) error {
 	return errNoHardware
 }
 
-func hwStartScreen(_ <-chan struct{}, _ func(image.Image)) error {
+func hwStartScreen(_ <-chan struct{}, _ func() VideoCaptureConfig, _ func() bool, _ func(bgra []byte, srcW, srcH int)) error {
 	return errNoHardware
 }
 

@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"image"
 	"io"
 	"mime"
 	"net/url"
@@ -36,6 +37,10 @@ const (
 	prefSTUNURLsKey      = "cotilla.ice.stun_urls"
 	prefNotificationsKey = "cotilla.notifications.enabled"
 	prefTrayEnabledKey   = "cotilla.tray.enabled"
+	prefCamResKey        = "cotilla.video.cam_res"
+	prefCamFPSKey        = "cotilla.video.cam_fps"
+	prefScreenMaxResKey  = "cotilla.video.screen_max_res"
+	prefScreenMaxFPSKey  = "cotilla.video.screen_max_fps"
 )
 
 // AppShellOptions configures optional runtime UI modes.
@@ -208,6 +213,24 @@ func (s *AppShell) loadPreferences() {
 		if camID := prefs.StringWithFallback(prefVideoInputKey, "default"); camID != "" {
 			_ = s.Media.SetVideoInputDevice(camID)
 		}
+		vcfg := media.DefaultVideoCaptureConfig()
+		if camResID := prefs.StringWithFallback(prefCamResKey, ""); camResID != "" {
+			if p, ok := media.FindPresetByID(media.WebcamResolutionPresets, camResID); ok {
+				vcfg.CamWidth, vcfg.CamHeight = p.Width, p.Height
+			}
+		}
+		if camFPS := prefs.IntWithFallback(prefCamFPSKey, 0); camFPS > 0 {
+			vcfg.CamFPS = camFPS
+		}
+		if scrResID := prefs.StringWithFallback(prefScreenMaxResKey, ""); scrResID != "" {
+			if p, ok := media.FindPresetByID(media.ScreenResolutionPresets, scrResID); ok {
+				vcfg.ScreenMaxWidth, vcfg.ScreenMaxHeight = p.Width, p.Height
+			}
+		}
+		if scrFPS := prefs.IntWithFallback(prefScreenMaxFPSKey, 0); scrFPS > 0 {
+			vcfg.ScreenMaxFPS = scrFPS
+		}
+		_ = s.Media.SetVideoCaptureConfig(vcfg)
 	}
 
 	if seedHex := prefs.StringWithFallback(prefSeedKey, ""); seedHex != "" {
@@ -372,17 +395,32 @@ func (s *AppShell) buildViews() {
 			peer.InvitedBy = s.Manager.InvitedBy(peer.Address)
 			ShowPeerDetailsDialog(s.Win, peer)
 		},
-		OnToggleMute: func(peerAddr string) {
-			muted := !s.Media.IsPeerMuted(peerAddr)
-			s.Media.SetPeerMuted(peerAddr, muted)
-			if muted {
+		GetPeerGain: func(peerAddr string) float64 {
+			return s.Media.GetPeerGain(peerAddr)
+		},
+		OnSetPeerGain: func(peerAddr string, gain float64) {
+			s.Media.SetPeerGain(peerAddr, gain)
+			if s.MediaStage != nil {
+				s.MediaStage.RefreshPeerGain(peerAddr, s.Media.GetPeerGain(peerAddr))
+			}
+		},
+		OnToggleMute: func(peerAddr string) float64 {
+			next := s.Media.TogglePeerMute(peerAddr)
+			if s.MediaStage != nil {
+				s.MediaStage.RefreshPeerGain(peerAddr, next)
+			}
+			if next == 0 {
 				s.State.PushToast("Muted "+store.ShortAddr(peerAddr), false)
 			} else {
 				s.State.PushToast("Unmuted "+store.ShortAddr(peerAddr), false)
 			}
+			return next
 		},
-		IsPeerMuted: func(peerAddr string) bool {
-			return s.Media.IsPeerMuted(peerAddr)
+		OnResetGain: func(peerAddr string) {
+			s.Media.ResetPeerGain(peerAddr)
+			if s.MediaStage != nil {
+				s.MediaStage.RefreshPeerGain(peerAddr, 1.0)
+			}
 		},
 		OnEvictPeer: func(peer store.PeerInfo) {
 			ShowEvictPeerDialog(s.Win, peer, func(reason string) {
@@ -431,7 +469,7 @@ func (s *AppShell) buildViews() {
 		},
 	})
 
-	s.MediaStage = NewMediaStageView(s.State, s.isMobile, MediaStageCallbacks{
+	s.MediaStage = NewMediaStageView(s.Win, s.State, s.isMobile, MediaStageCallbacks{
 		OnToggleMic: func() {
 			mic, _ := s.State.MicEnabled.Get()
 			if !mic && !platform.EnsureAudioPermission() {
@@ -469,6 +507,43 @@ func (s *AppShell) buildViews() {
 			s.refreshMainAreaLayout()
 		},
 		OnLeaveCall: func() { _ = s.Manager.LeaveCall() },
+		GetPeerGain: func(peerAddr string) float64 {
+			return s.Media.GetPeerGain(peerAddr)
+		},
+		OnSetPeerGain: func(peerAddr string, gain float64) {
+			s.Media.SetPeerGain(peerAddr, gain)
+		},
+		OnToggleMute: func(peerAddr string) float64 {
+			return s.Media.TogglePeerMute(peerAddr)
+		},
+		OnResetGain: func(peerAddr string) {
+			s.Media.ResetPeerGain(peerAddr)
+		},
+		GetPeerInfo: func(peerAddr string) *store.PeerInfo {
+			for _, p := range s.State.PeersSnapshot() {
+				if p.Address == peerAddr {
+					cp := p
+					return &cp
+				}
+			}
+			return nil
+		},
+		OnStartDM: func(peer string) {
+			if err := s.Manager.StartDM(peer); err != nil {
+				dialog.ShowError(err, s.Win)
+			}
+		},
+		OnPeerDetails: func(peer store.PeerInfo) {
+			peer.InvitedBy = s.Manager.InvitedBy(peer.Address)
+			ShowPeerDetailsDialog(s.Win, peer)
+		},
+		OnEvictPeer: func(peer store.PeerInfo) {
+			ShowEvictPeerDialog(s.Win, peer, func(reason string) {
+				if err := s.Manager.EvictPeer(peer.Address, reason); err != nil {
+					dialog.ShowError(err, s.Win)
+				}
+			})
+		},
 	})
 
 	s.mainArea = container.NewMax(s.ChatFeed.Root)
@@ -497,6 +572,9 @@ func (s *AppShell) bindState() {
 				s.workspaceBox.Show()
 			} else {
 				s.mobileCallFocused = false
+				if s.MediaStage != nil {
+					s.MediaStage.ResetForLeave()
+				}
 				s.workspaceBox.Hide()
 				s.Welcome.Root.Show()
 			}
@@ -544,6 +622,12 @@ func (s *AppShell) bindState() {
 			defer s.uiMu.Unlock()
 			s.handleTopic(topic)
 		})
+	})
+
+	s.State.SubscribeVideoFrames(func(peerAddr string, frame image.Image) {
+		if s.MediaStage != nil {
+			s.MediaStage.UpdateTileFrame(peerAddr, frame)
+		}
 	})
 }
 
@@ -698,6 +782,17 @@ func (s *AppShell) openSettings() {
 		},
 		OnVideoInputChanged: func(id string) {
 			s.App.Preferences().SetString(prefVideoInputKey, id)
+		},
+		OnVideoConfigChanged: func(cfg media.VideoCaptureConfig) {
+			prefs := s.App.Preferences()
+			if p, ok := media.FindPresetByDims(media.WebcamResolutionPresets, cfg.CamWidth, cfg.CamHeight); ok {
+				prefs.SetString(prefCamResKey, p.ID)
+			}
+			prefs.SetInt(prefCamFPSKey, cfg.CamFPS)
+			if p, ok := media.FindPresetByDims(media.ScreenResolutionPresets, cfg.ScreenMaxWidth, cfg.ScreenMaxHeight); ok {
+				prefs.SetString(prefScreenMaxResKey, p.ID)
+			}
+			prefs.SetInt(prefScreenMaxFPSKey, cfg.ScreenMaxFPS)
 		},
 		OnNotificationsChanged: func(enabled bool) {
 			s.notificationsEnabled = enabled

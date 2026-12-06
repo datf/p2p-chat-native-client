@@ -1,15 +1,27 @@
 package ui
 
 import (
+	"fmt"
 	"hash/fnv"
+	"image"
 	"image/color"
+	"math"
 	"strings"
+	"sync/atomic"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/datf/p2p-chat-native-client/internal/store"
+)
+
+// VideoFitMode controls how video fills a CallTile without ever stretching.
+type VideoFitMode int
+
+const (
+	VideoFitContain VideoFitMode = iota // Default: fit entire feed with black letterbox bands
+	VideoFitCover                       // Crop to fill tile while preserving aspect ratio
 )
 
 // AvatarBadge renders a deterministic colored circle with 2-letter initials
@@ -102,15 +114,33 @@ func (r *avatarRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *avatarRenderer) Destroy()                     {}
 
 // CallTile renders an active call participant's video frame or avatar fallback
-// along with speaking indicator and media status badges.
+// with speaking ring, Fit/Crop display mode, pinned/volume badges, and coalesced GPU frame updates.
 type CallTile struct {
 	widget.BaseWidget
-	participant store.CallParticipant
+	participant    store.CallParticipant
+	fitMode        VideoFitMode
+	pinned         bool
+	peerGain       float64
+	onTap          func()
+	onSecondaryTap func(pos fyne.Position)
+
+	renderer       *callTileRenderer
+	pendingFrame   atomic.Pointer[image.Image]
+	frameScheduled atomic.Bool
 }
 
-// NewCallTile constructs a CallTile widget.
+var (
+	_ fyne.Tappable          = (*CallTile)(nil)
+	_ fyne.SecondaryTappable = (*CallTile)(nil)
+)
+
+// NewCallTile constructs a CallTile widget defaulting to Fit (ImageFillContain) and GPU scaling.
 func NewCallTile(p store.CallParticipant) *CallTile {
-	t := &CallTile{participant: p}
+	t := &CallTile{
+		participant: p,
+		fitMode:     VideoFitContain,
+		peerGain:    1.0,
+	}
 	t.ExtendBaseWidget(t)
 	return t
 }
@@ -121,13 +151,106 @@ func (t *CallTile) SetParticipant(p store.CallParticipant) {
 	t.Refresh()
 }
 
+// SetFitMode updates whether video fits with black letterbox bands or crops to fill (never stretches).
+func (t *CallTile) SetFitMode(mode VideoFitMode) {
+	t.fitMode = mode
+	if t.renderer != nil {
+		if mode == VideoFitCover {
+			t.renderer.img.FillMode = canvas.ImageFillCover
+		} else {
+			t.renderer.img.FillMode = canvas.ImageFillContain
+		}
+		t.renderer.img.Refresh()
+	}
+}
+
+// FitMode returns the tile's active VideoFitMode.
+func (t *CallTile) FitMode() VideoFitMode {
+	return t.fitMode
+}
+
+// SetPinned toggles the PINNED overlay badge.
+func (t *CallTile) SetPinned(pinned bool) {
+	if t.pinned == pinned {
+		return
+	}
+	t.pinned = pinned
+	t.Refresh()
+}
+
+// SetPeerGain updates the tile's volume pill badge (shown when remote gain != 1.0).
+func (t *CallTile) SetPeerGain(gain float64) {
+	if math.Abs(t.peerGain-gain) < 0.005 {
+		return
+	}
+	t.peerGain = gain
+	t.Refresh()
+}
+
+// SetCallbacks wires primary tap (pin/unpin) and secondary tap / ⋮ menu handlers.
+func (t *CallTile) SetCallbacks(onTap func(), onSecondaryTap func(pos fyne.Position)) {
+	t.onTap = onTap
+	t.onSecondaryTap = onSecondaryTap
+}
+
+// Tapped implements fyne.Tappable.
+func (t *CallTile) Tapped(_ *fyne.PointEvent) {
+	if t.onTap != nil {
+		t.onTap()
+	}
+}
+
+// TappedSecondary implements fyne.SecondaryTappable (right-click context menu).
+func (t *CallTile) TappedSecondary(ev *fyne.PointEvent) {
+	if t.onSecondaryTap != nil && ev != nil {
+		t.onSecondaryTap(ev.AbsolutePosition)
+	}
+}
+
+// SetFrameAsync schedules a coalesced, image-only texture refresh on the Fyne UI thread.
+func (t *CallTile) SetFrameAsync(frame image.Image) {
+	if frame == nil || !t.Visible() {
+		return
+	}
+	t.pendingFrame.Store(&frame)
+	if !t.frameScheduled.CompareAndSwap(false, true) {
+		return
+	}
+	fyne.Do(func() {
+		t.frameScheduled.Store(false)
+		fp := t.pendingFrame.Swap(nil)
+		if fp == nil || *fp == nil || t.renderer == nil {
+			return
+		}
+		if !t.participant.HasVideo && !t.participant.IsScreen {
+			return
+		}
+		t.participant.Frame = *fp
+		t.renderer.img.Image = *fp
+		if !t.renderer.img.Visible() {
+			t.renderer.videoBg.Show()
+			t.renderer.img.Show()
+			t.renderer.avatar.Hide()
+		}
+		t.renderer.img.Refresh()
+	})
+}
+
 func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 	bg := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
 	bg.CornerRadius = 10
 	bg.StrokeWidth = 2
 
+	videoBg := canvas.NewRectangle(color.Black)
+	videoBg.CornerRadius = 6
+
 	img := canvas.NewImageFromImage(t.participant.Frame)
-	img.FillMode = canvas.ImageFillContain
+	if t.fitMode == VideoFitCover {
+		img.FillMode = canvas.ImageFillCover
+	} else {
+		img.FillMode = canvas.ImageFillContain
+	}
+	img.ScaleMode = canvas.ImageScaleFastest // GPU GL_LINEAR; eliminates CPU Catmull-Rom scaling
 
 	avatar := NewAvatarBadge(t.participant.PeerAddr, 56)
 	name := canvas.NewText("", color.White)
@@ -137,46 +260,115 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 	status := canvas.NewText("", color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
 	status.TextSize = 11
 
+	pinBg := canvas.NewRectangle(color.NRGBA{R: 0x4F, G: 0x46, B: 0xE5, A: 0xE0})
+	pinBg.CornerRadius = 4
+	pinTxt := canvas.NewText("PINNED", color.White)
+	pinTxt.TextStyle = fyne.TextStyle{Bold: true}
+	pinTxt.TextSize = 10
+
+	volBg := canvas.NewRectangle(color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xCC})
+	volBg.CornerRadius = 4
+	volTxt := canvas.NewText("", color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF})
+	volTxt.TextStyle = fyne.TextStyle{Bold: true}
+	volTxt.TextSize = 10
+
+	var menuBtn *widget.Button
+	menuBtn = widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
+		if t.onSecondaryTap == nil {
+			return
+		}
+		var pos fyne.Position
+		if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
+			pos = app.Driver().AbsolutePositionForObject(menuBtn)
+			pos.Y += menuBtn.Size().Height
+		}
+		t.onSecondaryTap(pos)
+	})
+	menuBtn.Importance = widget.LowImportance
+
 	r := &callTileRenderer{
-		tile:   t,
-		bg:     bg,
-		img:    img,
-		avatar: avatar,
-		name:   name,
-		status: status,
-		objs:   []fyne.CanvasObject{bg, img, avatar, name, status},
+		tile:    t,
+		bg:      bg,
+		videoBg: videoBg,
+		img:     img,
+		avatar:  avatar,
+		name:    name,
+		status:  status,
+		pinBg:   pinBg,
+		pinTxt:  pinTxt,
+		volBg:   volBg,
+		volTxt:  volTxt,
+		menuBtn: menuBtn,
+		objs:    []fyne.CanvasObject{bg, videoBg, img, avatar, pinBg, pinTxt, volBg, volTxt, menuBtn, name, status},
 	}
+	t.renderer = r
 	r.Refresh()
 	return r
 }
 
 type callTileRenderer struct {
-	tile   *CallTile
-	bg     *canvas.Rectangle
-	img    *canvas.Image
-	avatar *AvatarBadge
-	name   *canvas.Text
-	status *canvas.Text
-	objs   []fyne.CanvasObject
+	tile    *CallTile
+	bg      *canvas.Rectangle
+	videoBg *canvas.Rectangle
+	img     *canvas.Image
+	avatar  *AvatarBadge
+	name    *canvas.Text
+	status  *canvas.Text
+	pinBg   *canvas.Rectangle
+	pinTxt  *canvas.Text
+	volBg   *canvas.Rectangle
+	volTxt  *canvas.Text
+	menuBtn *widget.Button
+	objs    []fyne.CanvasObject
 }
 
 func (r *callTileRenderer) Layout(sz fyne.Size) {
 	r.bg.Move(fyne.NewPos(0, 0))
 	r.bg.Resize(sz)
 
-	r.img.Move(fyne.NewPos(4, 4))
-	r.img.Resize(fyne.NewSize(sz.Width-8, sz.Height-34))
+	vidPos := fyne.NewPos(4, 4)
+	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-8), fyne.Max(0, sz.Height-34))
+	r.videoBg.Move(vidPos)
+	r.videoBg.Resize(vidSz)
+	r.img.Move(vidPos)
+	r.img.Resize(vidSz)
 
 	avSz := r.avatar.MinSize()
 	r.avatar.Move(fyne.NewPos((sz.Width-avSz.Width)/2, (sz.Height-30-avSz.Height)/2))
 	r.avatar.Resize(avSz)
+
+	// Top-left badges: PINNED and volume override pill.
+	bx := float32(10)
+	by := float32(10)
+	if r.tile.pinned {
+		ts := r.pinTxt.MinSize()
+		pw := ts.Width + 10
+		ph := ts.Height + 4
+		r.pinBg.Move(fyne.NewPos(bx, by))
+		r.pinBg.Resize(fyne.NewSize(pw, ph))
+		r.pinTxt.Move(fyne.NewPos(bx+5, by+2))
+		bx += pw + 6
+	}
+	if !r.tile.participant.IsLocal && math.Abs(r.tile.peerGain-1.0) >= 0.005 {
+		ts := r.volTxt.MinSize()
+		vw := ts.Width + 10
+		vh := ts.Height + 4
+		r.volBg.Move(fyne.NewPos(bx, by))
+		r.volBg.Resize(fyne.NewSize(vw, vh))
+		r.volTxt.Move(fyne.NewPos(bx+5, by+2))
+	}
+
+	// Top-right discreet context menu button.
+	btnSz := fyne.NewSize(26, 26)
+	r.menuBtn.Move(fyne.NewPos(fyne.Max(4, sz.Width-btnSz.Width-8), 8))
+	r.menuBtn.Resize(btnSz)
 
 	r.name.Move(fyne.NewPos(10, sz.Height-26))
 	r.status.Move(fyne.NewPos(sz.Width-r.status.MinSize().Width-10, sz.Height-24))
 }
 
 func (r *callTileRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(180, 140)
+	return fyne.NewSize(minGridTileW, minGridTileH)
 }
 
 func (r *callTileRenderer) Refresh() {
@@ -193,24 +385,64 @@ func (r *callTileRenderer) Refresh() {
 	r.name.Text = label
 	r.status.Text = formatCallMediaFlags(p)
 
+	if r.tile.fitMode == VideoFitCover {
+		r.img.FillMode = canvas.ImageFillCover
+	} else {
+		r.img.FillMode = canvas.ImageFillContain
+	}
+	r.img.ScaleMode = canvas.ImageScaleFastest
+
 	if (p.HasVideo || p.IsScreen) && p.Frame != nil {
 		r.img.Image = p.Frame
+		r.videoBg.Show()
 		r.img.Show()
 		r.avatar.Hide()
 		r.img.Refresh()
 	} else {
 		r.img.Image = nil
+		r.videoBg.Hide()
 		r.img.Hide()
 		r.avatar.SetPeer(p.PeerAddr, p.IsSpeaking)
 		r.avatar.Show()
 	}
+
+	if r.tile.pinned {
+		r.pinBg.Show()
+		r.pinTxt.Show()
+	} else {
+		r.pinBg.Hide()
+		r.pinTxt.Hide()
+	}
+
+	if !p.IsLocal && math.Abs(r.tile.peerGain-1.0) >= 0.005 {
+		if r.tile.peerGain <= 0 {
+			r.volTxt.Text = "MUTED"
+			r.volBg.FillColor = color.NRGBA{R: 0xDC, G: 0x26, B: 0x26, A: 0xE0}
+		} else {
+			r.volTxt.Text = fmt.Sprintf("%d%%", int(math.Round(r.tile.peerGain*100)))
+			r.volBg.FillColor = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xCC}
+		}
+		r.volBg.Show()
+		r.volTxt.Show()
+		r.volBg.Refresh()
+		r.volTxt.Refresh()
+	} else {
+		r.volBg.Hide()
+		r.volTxt.Hide()
+	}
+
+	r.Layout(r.tile.Size())
 	r.bg.Refresh()
 	r.name.Refresh()
 	r.status.Refresh()
 }
 
 func (r *callTileRenderer) Objects() []fyne.CanvasObject { return r.objs }
-func (r *callTileRenderer) Destroy()                     {}
+func (r *callTileRenderer) Destroy() {
+	if r.tile != nil && r.tile.renderer == r {
+		r.tile.renderer = nil
+	}
+}
 
 func formatCallMediaFlags(p store.CallParticipant) string {
 	var flags []string

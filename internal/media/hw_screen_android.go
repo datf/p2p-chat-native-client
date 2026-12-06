@@ -4,11 +4,10 @@ package media
 
 import (
 	"errors"
-	"image"
 )
 
 var errNotImplemented = errors.New("media: hardware capture not implemented in Android")
 
-func hwStartScreen(_ <-chan struct{}, _ func(image.Image)) error {
+func hwStartScreen(_ <-chan struct{}, _ func() VideoCaptureConfig, _ func() bool, _ func(bgra []byte, srcW, srcH int)) error {
 	return errNotImplemented
 }

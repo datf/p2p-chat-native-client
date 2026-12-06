@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
@@ -74,11 +75,18 @@ type Manager struct {
 	attachmentPaths map[string]string
 	callFrames      map[string][]store.ReceivedCallFrame
 
-	callStopCh   chan struct{}
-	callStarted  time.Time
-	activeCallID string
-	activeCallDM bool
-	userAgent    string
+	callStopCh       chan struct{}
+	callStarted      time.Time
+	activeCallID     string
+	activeCallDM     bool
+	userAgent        string
+	recordCallFrames atomic.Bool
+}
+
+// SetRecordCallFrames enables or disables recording base64-encoded inbound SFrame payloads
+// for the HTTP control/test API (disabled by default to avoid allocation overhead).
+func (m *Manager) SetRecordCallFrames(enabled bool) {
+	m.recordCallFrames.Store(enabled)
 }
 
 // AppVersion is the client version used in the outbound User-Agent header.

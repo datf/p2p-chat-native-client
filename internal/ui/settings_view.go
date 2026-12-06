@@ -28,6 +28,7 @@ type SettingsCallbacks struct {
 	OnAudioInputChanged    func(deviceID string)
 	OnAudioOutputChanged   func(deviceID string)
 	OnVideoInputChanged    func(deviceID string)
+	OnVideoConfigChanged   func(cfg media.VideoCaptureConfig)
 	OnNotificationsChanged func(enabled bool)
 	OnTrayChanged          func(enabled bool)
 }
@@ -205,8 +206,95 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		})
 		camSelect.Selected = deviceNameByID(camDevs, med.VideoInputID)
 
+		applyVideoCfg := func(mut func(cfg *media.VideoCaptureConfig)) {
+			cfg := med.VideoCaptureConfig()
+			mut(&cfg)
+			_ = med.SetVideoCaptureConfig(cfg)
+			if cb.OnVideoConfigChanged != nil {
+				cb.OnVideoConfigChanged(med.VideoCaptureConfig())
+			}
+		}
+
+		curCfg := med.VideoCaptureConfig()
+		camResLabels := make([]string, 0, len(media.WebcamResolutionPresets))
+		camResByLabel := make(map[string]media.VideoResolutionPreset, len(media.WebcamResolutionPresets))
+		selectedCamRes := media.WebcamResolutionPresets[1].Label // 480p default
+		for _, p := range media.WebcamResolutionPresets {
+			camResLabels = append(camResLabels, p.Label)
+			camResByLabel[p.Label] = p
+			if p.Width == curCfg.CamWidth && p.Height == curCfg.CamHeight {
+				selectedCamRes = p.Label
+			}
+		}
+		camResSelect := widget.NewSelect(camResLabels, func(choice string) {
+			if p, ok := camResByLabel[choice]; ok {
+				applyVideoCfg(func(c *media.VideoCaptureConfig) {
+					c.CamWidth = p.Width
+					c.CamHeight = p.Height
+				})
+			}
+		})
+		camResSelect.Selected = selectedCamRes
+
+		camFPSLabels := make([]string, 0, len(media.WebcamFPSPresets))
+		camFPSByLabel := make(map[string]int, len(media.WebcamFPSPresets))
+		selectedCamFPS := fmt.Sprintf("%d FPS", curCfg.CamFPS)
+		for _, f := range media.WebcamFPSPresets {
+			lbl := fmt.Sprintf("%d FPS", f)
+			camFPSLabels = append(camFPSLabels, lbl)
+			camFPSByLabel[lbl] = f
+		}
+		if _, ok := camFPSByLabel[selectedCamFPS]; !ok {
+			selectedCamFPS = "24 FPS"
+		}
+		camFPSSelect := widget.NewSelect(camFPSLabels, func(choice string) {
+			if f, ok := camFPSByLabel[choice]; ok {
+				applyVideoCfg(func(c *media.VideoCaptureConfig) { c.CamFPS = f })
+			}
+		})
+		camFPSSelect.Selected = selectedCamFPS
+
+		scrResLabels := make([]string, 0, len(media.ScreenResolutionPresets))
+		scrResByLabel := make(map[string]media.VideoResolutionPreset, len(media.ScreenResolutionPresets))
+		selectedScrRes := media.ScreenResolutionPresets[0].Label // 720p default
+		for _, p := range media.ScreenResolutionPresets {
+			scrResLabels = append(scrResLabels, p.Label)
+			scrResByLabel[p.Label] = p
+			if p.Width == curCfg.ScreenMaxWidth && p.Height == curCfg.ScreenMaxHeight {
+				selectedScrRes = p.Label
+			}
+		}
+		scrResSelect := widget.NewSelect(scrResLabels, func(choice string) {
+			if p, ok := scrResByLabel[choice]; ok {
+				applyVideoCfg(func(c *media.VideoCaptureConfig) {
+					c.ScreenMaxWidth = p.Width
+					c.ScreenMaxHeight = p.Height
+				})
+			}
+		})
+		scrResSelect.Selected = selectedScrRes
+
+		scrFPSLabels := make([]string, 0, len(media.ScreenFPSPresets))
+		scrFPSByLabel := make(map[string]int, len(media.ScreenFPSPresets))
+		selectedScrFPS := fmt.Sprintf("%d FPS", curCfg.ScreenMaxFPS)
+		for _, f := range media.ScreenFPSPresets {
+			lbl := fmt.Sprintf("%d FPS", f)
+			scrFPSLabels = append(scrFPSLabels, lbl)
+			scrFPSByLabel[lbl] = f
+		}
+		if _, ok := scrFPSByLabel[selectedScrFPS]; !ok {
+			selectedScrFPS = "15 FPS"
+		}
+		scrFPSSelect := widget.NewSelect(scrFPSLabels, func(choice string) {
+			if f, ok := scrFPSByLabel[choice]; ok {
+				applyVideoCfg(func(c *media.VideoCaptureConfig) { c.ScreenMaxFPS = f })
+			}
+		})
+		scrFPSSelect.Selected = selectedScrFPS
+
 		previewImg := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 320, 200)))
 		previewImg.FillMode = canvas.ImageFillContain
+		previewImg.ScaleMode = canvas.ImageScaleFastest
 		previewImg.SetMinSize(fyne.NewSize(320, 200))
 
 		previewRunning := false
@@ -229,7 +317,13 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		})
 
 		return container.NewVScroll(container.NewVBox(
-			widget.NewForm(widget.NewFormItem("Camera", camSelect)),
+			widget.NewForm(
+				widget.NewFormItem("Camera", camSelect),
+				widget.NewFormItem("Webcam Resolution", camResSelect),
+				widget.NewFormItem("Webcam FPS", camFPSSelect),
+				widget.NewFormItem("Max Screen Resolution", scrResSelect),
+				widget.NewFormItem("Max Screen FPS", scrFPSSelect),
+			),
 			widget.NewSeparator(),
 			container.NewCenter(previewImg),
 			container.NewHBox(layout.NewSpacer(), previewBtn, layout.NewSpacer()),

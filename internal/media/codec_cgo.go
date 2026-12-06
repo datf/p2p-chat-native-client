@@ -11,8 +11,13 @@ package media
 #include <vpx/vpx_decoder.h>
 #include <vpx/vp8cx.h>
 #include <vpx/vp8dx.h>
+#include "codec_yuv.h"
 
-static int vpx_enc_init(vpx_codec_ctx_t *ctx, int w, int h, int bitrate_kbps) {
+static int vpx_enc_init_tuned(
+	vpx_codec_ctx_t *ctx,
+	int w, int h,
+	int bitrate_kbps, int fps, int threads, int is_screen
+) {
 	vpx_codec_enc_cfg_t cfg;
 	if (vpx_codec_enc_config_default(vpx_codec_vp8_cx(), &cfg, 0) != VPX_CODEC_OK) {
 		return -1;
@@ -20,17 +25,23 @@ static int vpx_enc_init(vpx_codec_ctx_t *ctx, int w, int h, int bitrate_kbps) {
 	cfg.g_w = (unsigned int)w;
 	cfg.g_h = (unsigned int)h;
 	cfg.g_timebase.num = 1;
-	cfg.g_timebase.den = 30;
+	cfg.g_timebase.den = (fps > 0) ? fps : 30;
+	cfg.g_threads = (unsigned int)(threads > 0 ? threads : 1);
 	cfg.rc_target_bitrate = (unsigned int)bitrate_kbps;
 	cfg.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
 	cfg.g_lag_in_frames = 0;
 	cfg.rc_end_usage = VPX_CBR;
 	cfg.kf_mode = VPX_KF_AUTO;
-	cfg.kf_max_dist = 60;
+	cfg.kf_max_dist = (unsigned int)((fps > 0 ? fps : 15) * 4);
 	if (vpx_codec_enc_init(ctx, vpx_codec_vp8_cx(), &cfg, 0) != VPX_CODEC_OK) {
 		return -2;
 	}
-	vpx_codec_control(ctx, VP8E_SET_CPUUSED, 6);
+	vpx_codec_control(ctx, VP8E_SET_TOKEN_PARTITIONS, 2);
+	vpx_codec_control(ctx, VP8E_SET_CPUUSED, is_screen ? 10 : 8);
+	if (is_screen) {
+		vpx_codec_control(ctx, VP8E_SET_SCREEN_CONTENT_MODE, 1);
+		vpx_codec_control(ctx, VP8E_SET_STATIC_THRESHOLD, 100);
+	}
 	return 0;
 }
 
@@ -41,32 +52,14 @@ static int vpx_dec_init_vp8(vpx_codec_ctx_t *ctx) {
 	return 0;
 }
 
-static int vpx_encode_i420(
+static int vpx_encode_img(
 	vpx_codec_ctx_t *ctx,
-	int w, int h,
-	const unsigned char *y_plane, int y_stride,
-	const unsigned char *u_plane, int u_stride,
-	const unsigned char *v_plane, int v_stride,
+	vpx_image_t *img,
 	int64_t pts, int force_kf,
 	unsigned char **out_buf, size_t *out_len
 ) {
-	vpx_image_t img;
-	if (!vpx_img_alloc(&img, VPX_IMG_FMT_I420, (unsigned int)w, (unsigned int)h, 1)) {
-		return -1;
-	}
-	for (int row = 0; row < h; row++) {
-		memcpy(img.planes[VPX_PLANE_Y] + row * img.stride[VPX_PLANE_Y], y_plane + row * y_stride, (size_t)w);
-	}
-	int ch = (h + 1) / 2;
-	int cw = (w + 1) / 2;
-	for (int row = 0; row < ch; row++) {
-		memcpy(img.planes[VPX_PLANE_U] + row * img.stride[VPX_PLANE_U], u_plane + row * u_stride, (size_t)cw);
-		memcpy(img.planes[VPX_PLANE_V] + row * img.stride[VPX_PLANE_V], v_plane + row * v_stride, (size_t)cw);
-	}
 	vpx_enc_frame_flags_t flags = force_kf ? VPX_EFLAG_FORCE_KF : 0;
-	vpx_codec_err_t res = vpx_codec_encode(ctx, &img, (vpx_codec_pts_t)pts, 1, flags, VPX_DL_REALTIME);
-	vpx_img_free(&img);
-	if (res != VPX_CODEC_OK) {
+	if (vpx_codec_encode(ctx, img, (vpx_codec_pts_t)pts, 1, flags, VPX_DL_REALTIME) != VPX_CODEC_OK) {
 		return -2;
 	}
 	vpx_codec_iter_t iter = NULL;
@@ -88,13 +81,11 @@ static int vpx_encode_i420(
 	return 0;
 }
 
-static int vpx_decode_to_i420(
+static int vpx_decode_frame(
 	vpx_codec_ctx_t *ctx,
 	const unsigned char *data, size_t data_len,
 	int *out_w, int *out_h,
-	unsigned char **out_y, int *out_y_stride,
-	unsigned char **out_u, int *out_u_stride,
-	unsigned char **out_v, int *out_v_stride
+	vpx_image_t **out_img
 ) {
 	if (vpx_codec_decode(ctx, data, (unsigned int)data_len, NULL, 0) != VPX_CODEC_OK) {
 		return -1;
@@ -104,29 +95,9 @@ static int vpx_decode_to_i420(
 	if (!img) {
 		return -2;
 	}
-	int w = (int)img->d_w;
-	int h = (int)img->d_h;
-	int ch = (h + 1) / 2;
-	int cw = (w + 1) / 2;
-	unsigned char *y = (unsigned char *)malloc((size_t)(w * h));
-	unsigned char *u = (unsigned char *)malloc((size_t)(cw * ch));
-	unsigned char *v = (unsigned char *)malloc((size_t)(cw * ch));
-	if (!y || !u || !v) {
-		free(y); free(u); free(v);
-		return -3;
-	}
-	for (int row = 0; row < h; row++) {
-		memcpy(y + row * w, img->planes[VPX_PLANE_Y] + row * img->stride[VPX_PLANE_Y], (size_t)w);
-	}
-	for (int row = 0; row < ch; row++) {
-		memcpy(u + row * cw, img->planes[VPX_PLANE_U] + row * img->stride[VPX_PLANE_U], (size_t)cw);
-		memcpy(v + row * cw, img->planes[VPX_PLANE_V] + row * img->stride[VPX_PLANE_V], (size_t)cw);
-	}
-	*out_w = w;
-	*out_h = h;
-	*out_y = y; *out_y_stride = w;
-	*out_u = u; *out_u_stride = cw;
-	*out_v = v; *out_v_stride = cw;
+	*out_w = (int)img->d_w;
+	*out_h = (int)img->d_h;
+	*out_img = img;
 	return 0;
 }
 */
@@ -154,14 +125,17 @@ const (
 	vp8KeyframeStep = 60
 )
 
-// OpusCodec encodes and decodes 48kHz mono S16LE PCM using libopus.
+// OpusCodec encodes and decodes 48kHz mono S16LE PCM using libopus,
+// maintaining independent per-peer decoder states for multi-speaker calls.
 type OpusCodec struct {
-	mu  sync.Mutex
-	enc *C.OpusEncoder
-	dec *C.OpusDecoder
+	mu       sync.Mutex
+	enc      *C.OpusEncoder
+	dec      *C.OpusDecoder
+	peerDecs map[string]*C.OpusDecoder
+	closed   bool
 }
 
-// NewOpusCodec initializes a libopus VoIP encoder and decoder.
+// NewOpusCodec initializes a libopus VoIP encoder and default decoder.
 func NewOpusCodec() (*OpusCodec, error) {
 	var encErr, decErr C.int
 	enc := C.opus_encoder_create(opusSampleRate, opusChannels, C.OPUS_APPLICATION_VOIP, &encErr)
@@ -173,15 +147,20 @@ func NewOpusCodec() (*OpusCodec, error) {
 		C.opus_encoder_destroy(enc)
 		return nil, fmt.Errorf("opus_decoder_create failed: %d", int(decErr))
 	}
-	c := &OpusCodec{enc: enc, dec: dec}
+	c := &OpusCodec{
+		enc:      enc,
+		dec:      dec,
+		peerDecs: make(map[string]*C.OpusDecoder),
+	}
 	runtime.SetFinalizer(c, (*OpusCodec).Close)
 	return c, nil
 }
 
-// Close releases libopus resources.
+// Close releases all libopus encoder and per-peer decoder resources.
 func (c *OpusCodec) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	if c.enc != nil {
 		C.opus_encoder_destroy(c.enc)
 		c.enc = nil
@@ -189,6 +168,24 @@ func (c *OpusCodec) Close() {
 	if c.dec != nil {
 		C.opus_decoder_destroy(c.dec)
 		c.dec = nil
+	}
+	for peerID, dec := range c.peerDecs {
+		if dec != nil {
+			C.opus_decoder_destroy(dec)
+		}
+		delete(c.peerDecs, peerID)
+	}
+}
+
+// RemovePeerDecoder destroys the per-peer Opus decoder for peerID.
+func (c *OpusCodec) RemovePeerDecoder(peerID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dec, ok := c.peerDecs[peerID]; ok {
+		if dec != nil {
+			C.opus_decoder_destroy(dec)
+		}
+		delete(c.peerDecs, peerID)
 	}
 }
 
@@ -215,9 +212,13 @@ func (c *OpusCodec) EncodePCM(pcm []byte) ([]byte, error) {
 	return out[:int(written)], nil
 }
 
-// DecodeOpus decodes an Opus packet into 48kHz mono S16LE PCM.
-// Falls back to PureGoCodec if the packet is a synthetic PureGoCodec frame.
+// DecodeOpus decodes an Opus packet using the default decoder.
 func (c *OpusCodec) DecodeOpus(opus []byte) ([]byte, error) {
+	return c.DecodeOpusForPeer("", opus)
+}
+
+// DecodeOpusForPeer decodes an Opus packet using an isolated per-peer libopus decoder.
+func (c *OpusCodec) DecodeOpusForPeer(peerID string, opus []byte) ([]byte, error) {
 	if len(opus) <= len(OpusSilenceFrame) {
 		return make([]byte, opusFrameBytes), nil
 	}
@@ -226,11 +227,28 @@ func (c *OpusCodec) DecodeOpus(opus []byte) ([]byte, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dec == nil {
+	if c.closed {
+		return PureGoCodec{}.DecodeOpus(opus)
+	}
+	dec := c.dec
+	if peerID != "" {
+		var ok bool
+		dec, ok = c.peerDecs[peerID]
+		if !ok || dec == nil {
+			var decErr C.int
+			created := C.opus_decoder_create(opusSampleRate, opusChannels, &decErr)
+			if decErr != C.OPUS_OK || created == nil {
+				return PureGoCodec{}.DecodeOpus(opus)
+			}
+			c.peerDecs[peerID] = created
+			dec = created
+		}
+	}
+	if dec == nil {
 		return PureGoCodec{}.DecodeOpus(opus)
 	}
 	var samples [opusFrameSize * 6]C.opus_int16
-	decoded := C.opus_decode(c.dec, (*C.uchar)(unsafe.Pointer(&opus[0])), C.opus_int32(len(opus)), &samples[0], opusFrameSize*6, 0)
+	decoded := C.opus_decode(dec, (*C.uchar)(unsafe.Pointer(&opus[0])), C.opus_int32(len(opus)), &samples[0], opusFrameSize*6, 0)
 	if decoded < 0 {
 		return PureGoCodec{}.DecodeOpus(opus)
 	}
@@ -243,103 +261,104 @@ func (c *OpusCodec) DecodeOpus(opus []byte) ([]byte, error) {
 	return out, nil
 }
 
-// VP8Codec encodes and decodes VP8 frames using libvpx.
-type VP8Codec struct {
-	mu      sync.Mutex
-	enc     C.vpx_codec_ctx_t
-	dec     C.vpx_codec_ctx_t
-	encInit bool
-	decInit bool
-	encW    int
-	encH    int
-	pts     int64
-	forceKF atomic.Bool
+type vp8Encoder struct {
+	mu         sync.Mutex
+	ctx        C.vpx_codec_ctx_t
+	init       bool
+	encImg     C.vpx_image_t
+	encImgInit bool
+	w, h, fps  int
+	isScreen   bool
+	pts        int64
+	forceKF    atomic.Bool
 }
 
-// RequestKeyFrame requests that the next EncodeImage call emit a VP8 keyframe.
-func (c *VP8Codec) RequestKeyFrame() {
-	c.forceKF.Store(true)
-}
-
-// NewVP8Codec initializes a libvpx VP8 decoder (encoder initializes lazily on first frame dimensions).
-func NewVP8Codec() (*VP8Codec, error) {
-	c := &VP8Codec{}
-	if rc := C.vpx_dec_init_vp8(&c.dec); rc != 0 {
-		return nil, fmt.Errorf("vpx_dec_init failed: %d", int(rc))
+func (e *vp8Encoder) close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.encImgInit {
+		C.vpx_img_free(&e.encImg)
+		e.encImgInit = false
 	}
-	c.decInit = true
-	runtime.SetFinalizer(c, (*VP8Codec).Close)
-	return c, nil
-}
-
-// Close releases libvpx contexts.
-func (c *VP8Codec) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.encInit {
-		C.vpx_codec_destroy(&c.enc)
-		c.encInit = false
-	}
-	if c.decInit {
-		C.vpx_codec_destroy(&c.dec)
-		c.decInit = false
+	if e.init {
+		C.vpx_codec_destroy(&e.ctx)
+		e.init = false
 	}
 }
 
-// EncodeImage converts img to I420 and encodes a VP8 frame.
-func (c *VP8Codec) EncodeImage(img image.Image) ([]byte, error) {
-	if img == nil {
-		return nil, errors.New("media: nil image")
+func vp8BitrateForSize(w, h int) int {
+	px := w * h
+	switch {
+	case px <= 640*360:
+		return 450
+	case px <= 640*480:
+		return 800
+	case px <= 1280*720:
+		return 1500
+	case px <= 1920*1080:
+		return 2500
+	default:
+		return 4000
 	}
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	// VP8 requires even dimensions >= 2.
-	w = (w / 2) * 2
-	h = (h / 2) * 2
-	if w < 2 || h < 2 {
-		return nil, errors.New("media: image too small for VP8")
-	}
+}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func vp8ThreadCount() int {
+	return min(max(runtime.NumCPU()/2, 2), 4)
+}
 
-	if !c.encInit || c.encW != w || c.encH != h {
-		if c.encInit {
-			C.vpx_codec_destroy(&c.enc)
-			c.encInit = false
+func (e *vp8Encoder) ensureLocked(w, h, fps int, isScreen bool) error {
+	if fps <= 0 {
+		if isScreen {
+			fps = 15
+		} else {
+			fps = 24
 		}
-		bitrate := 450
-		if w >= 640 {
-			bitrate = 800
-		}
-		if rc := C.vpx_enc_init(&c.enc, C.int(w), C.int(h), C.int(bitrate)); rc != 0 {
-			return nil, fmt.Errorf("vpx_enc_init(%dx%d) failed: %d", w, h, int(rc))
-		}
-		c.encInit = true
-		c.encW = w
-		c.encH = h
-		c.pts = 0
 	}
+	if e.init && e.encImgInit && e.w == w && e.h == h && e.fps == fps && e.isScreen == isScreen {
+		return nil
+	}
+	if e.encImgInit {
+		C.vpx_img_free(&e.encImg)
+		e.encImgInit = false
+	}
+	if e.init {
+		C.vpx_codec_destroy(&e.ctx)
+		e.init = false
+	}
+	screenFlag := C.int(0)
+	if isScreen {
+		screenFlag = 1
+	}
+	bitrate := vp8BitrateForSize(w, h)
+	if rc := C.vpx_enc_init_tuned(&e.ctx, C.int(w), C.int(h), C.int(bitrate), C.int(fps), C.int(vp8ThreadCount()), screenFlag); rc != 0 {
+		return fmt.Errorf("vpx_enc_init_tuned(%dx%d) failed: %d", w, h, int(rc))
+	}
+	if C.vpx_img_alloc(&e.encImg, C.VPX_IMG_FMT_I420, C.uint(w), C.uint(h), 16) == nil {
+		C.vpx_codec_destroy(&e.ctx)
+		return fmt.Errorf("vpx_img_alloc(%dx%d) failed", w, h)
+	}
+	e.init = true
+	e.encImgInit = true
+	e.w = w
+	e.h = h
+	e.fps = fps
+	e.isScreen = isScreen
+	e.pts = 0
+	return nil
+}
 
-	yPlane, uPlane, vPlane := imageToI420(img, w, h)
+func (e *vp8Encoder) encodeCurrentImgLocked() ([]byte, error) {
 	forceKF := C.int(0)
-	if c.pts%vp8KeyframeStep == 0 || c.forceKF.Swap(false) {
+	kfStep := int64(max(e.fps*4, vp8KeyframeStep))
+	if e.pts%kfStep == 0 || e.forceKF.Swap(false) {
 		forceKF = 1
 	}
 	var outBuf *C.uchar
 	var outLen C.size_t
-	rc := C.vpx_encode_i420(
-		&c.enc,
-		C.int(w), C.int(h),
-		(*C.uchar)(unsafe.Pointer(&yPlane[0])), C.int(w),
-		(*C.uchar)(unsafe.Pointer(&uPlane[0])), C.int(w/2),
-		(*C.uchar)(unsafe.Pointer(&vPlane[0])), C.int(w/2),
-		C.int64_t(c.pts), forceKF,
-		&outBuf, &outLen,
-	)
-	c.pts++
+	rc := C.vpx_encode_img(&e.ctx, &e.encImg, C.int64_t(e.pts), forceKF, &outBuf, &outLen)
+	e.pts++
 	if rc != 0 {
-		return nil, fmt.Errorf("vpx_encode_i420 failed: %d", int(rc))
+		return nil, fmt.Errorf("vpx_encode_img failed: %d", int(rc))
 	}
 	if outBuf == nil || outLen == 0 {
 		return nil, nil
@@ -348,79 +367,284 @@ func (c *VP8Codec) EncodeImage(img image.Image) ([]byte, error) {
 	return C.GoBytes(unsafe.Pointer(outBuf), C.int(outLen)), nil
 }
 
-// DecodeVP8 decodes a VP8 frame (or falls back to JPEG for PureGoCodec interoperability).
+type vp8PeerDecoder struct {
+	mu     sync.Mutex
+	ctx    C.vpx_codec_ctx_t
+	init   bool
+	bufs   [2]*image.RGBA
+	bufIdx int
+}
+
+func (d *vp8PeerDecoder) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.init {
+		C.vpx_codec_destroy(&d.ctx)
+		d.init = false
+	}
+}
+
+func (d *vp8PeerDecoder) decode(data []byte) (image.Image, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.init {
+		if rc := C.vpx_dec_init_vp8(&d.ctx); rc != 0 {
+			return nil, fmt.Errorf("vpx_dec_init failed: %d", int(rc))
+		}
+		d.init = true
+	}
+	var w, h C.int
+	var vpxImg *C.vpx_image_t
+	rc := C.vpx_decode_frame(
+		&d.ctx,
+		(*C.uchar)(unsafe.Pointer(&data[0])), C.size_t(len(data)),
+		&w, &h, &vpxImg,
+	)
+	if rc != 0 || vpxImg == nil {
+		return nil, fmt.Errorf("vpx_decode_frame failed: %d", int(rc))
+	}
+	iw, ih := int(w), int(h)
+	buf := d.bufs[d.bufIdx]
+	if buf == nil || buf.Bounds().Dx() != iw || buf.Bounds().Dy() != ih {
+		buf = image.NewRGBA(image.Rect(0, 0, iw, ih))
+		d.bufs[d.bufIdx] = buf
+	}
+	C.i420_to_rgba_into(vpxImg, (*C.uint8_t)(unsafe.Pointer(&buf.Pix[0])))
+	d.bufIdx ^= 1
+	return buf, nil
+}
+
+// VP8Codec encodes and decodes VP8 frames using libvpx with independent camera/screen
+// encoders and per-peer decoders writing directly into ping-pong *image.RGBA buffers.
+type VP8Codec struct {
+	camEnc    vp8Encoder
+	screenEnc vp8Encoder
+
+	decMu    sync.Mutex
+	peerDecs map[string]*vp8PeerDecoder
+	closed   bool
+}
+
+// NewVP8Codec initializes a libvpx VP8 codec manager.
+func NewVP8Codec() (*VP8Codec, error) {
+	c := &VP8Codec{
+		peerDecs: make(map[string]*vp8PeerDecoder),
+	}
+	// Verify libvpx decoder initializes cleanly on this host.
+	var probe C.vpx_codec_ctx_t
+	if rc := C.vpx_dec_init_vp8(&probe); rc != 0 {
+		return nil, fmt.Errorf("vpx_dec_init failed: %d", int(rc))
+	}
+	C.vpx_codec_destroy(&probe)
+	runtime.SetFinalizer(c, (*VP8Codec).Close)
+	return c, nil
+}
+
+// RequestKeyFrame requests that the next camera and screen encode emit a VP8 keyframe.
+func (c *VP8Codec) RequestKeyFrame() {
+	c.camEnc.forceKF.Store(true)
+	c.screenEnc.forceKF.Store(true)
+}
+
+// HasPendingScreenKeyFrame reports whether a screen keyframe has been requested (e.g. via RTCP PLI).
+func (c *VP8Codec) HasPendingScreenKeyFrame() bool {
+	return c.screenEnc.forceKF.Load()
+}
+
+// Close releases all libvpx encoder and decoder contexts.
+func (c *VP8Codec) Close() {
+	c.camEnc.close()
+	c.screenEnc.close()
+	c.decMu.Lock()
+	c.closed = true
+	decs := make([]*vp8PeerDecoder, 0, len(c.peerDecs))
+	for peerID, d := range c.peerDecs {
+		decs = append(decs, d)
+		delete(c.peerDecs, peerID)
+	}
+	c.decMu.Unlock()
+	for _, d := range decs {
+		d.close()
+	}
+}
+
+// RemovePeerDecoder destroys the per-peer VP8 decoder for peerID.
+func (c *VP8Codec) RemovePeerDecoder(peerID string) {
+	c.decMu.Lock()
+	d := c.peerDecs[peerID]
+	delete(c.peerDecs, peerID)
+	c.decMu.Unlock()
+	if d != nil {
+		d.close()
+	}
+}
+
+// EncodeImage converts img to I420 and encodes a VP8 frame using the camera encoder.
+func (c *VP8Codec) EncodeImage(img image.Image) ([]byte, error) {
+	return c.EncodeImageWithCap(img, 0, 0, 24, false)
+}
+
+// EncodeImageWithCap downscales (aspect-preserving, never upscaling) and encodes img to VP8.
+func (c *VP8Codec) EncodeImageWithCap(img image.Image, maxW, maxH, fps int, isScreen bool) ([]byte, error) {
+	if img == nil {
+		return nil, errors.New("media: nil image")
+	}
+	b := img.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW < 2 || srcH < 2 {
+		return nil, errors.New("media: image too small for VP8")
+	}
+	dstW, dstH := FitDimensions(srcW, srcH, maxW, maxH)
+
+	enc := &c.camEnc
+	if isScreen {
+		enc = &c.screenEnc
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if err := enc.ensureLocked(dstW, dstH, fps, isScreen); err != nil {
+		return nil, err
+	}
+
+	switch src := img.(type) {
+	case *image.RGBA:
+		off := src.PixOffset(b.Min.X, b.Min.Y)
+		C.packed_scale_to_i420(
+			(*C.uint8_t)(unsafe.Pointer(&src.Pix[off])),
+			C.int(srcW), C.int(srcH), C.int(src.Stride),
+			0, 1, 2,
+			&enc.encImg,
+		)
+	case *image.NRGBA:
+		off := src.PixOffset(b.Min.X, b.Min.Y)
+		C.packed_scale_to_i420(
+			(*C.uint8_t)(unsafe.Pointer(&src.Pix[off])),
+			C.int(srcW), C.int(srcH), C.int(src.Stride),
+			0, 1, 2,
+			&enc.encImg,
+		)
+	case *image.YCbCr:
+		if src.SubsampleRatio == image.YCbCrSubsampleRatio420 {
+			yOff := src.YOffset(b.Min.X, b.Min.Y)
+			cOff := src.COffset(b.Min.X, b.Min.Y)
+			C.i420_scale_into(
+				(*C.uint8_t)(unsafe.Pointer(&src.Y[yOff])), C.int(src.YStride),
+				(*C.uint8_t)(unsafe.Pointer(&src.Cb[cOff])),
+				(*C.uint8_t)(unsafe.Pointer(&src.Cr[cOff])), C.int(src.CStride),
+				C.int(srcW&^1), C.int(srcH&^1),
+				&enc.encImg,
+			)
+		} else {
+			fillGenericImageToVPX(img, dstW, dstH, &enc.encImg)
+		}
+	default:
+		fillGenericImageToVPX(img, dstW, dstH, &enc.encImg)
+	}
+	return enc.encodeCurrentImgLocked()
+}
+
+// EncodeBGRA performs fused C downscale + BGRA->I420 directly into persistent vpx_image_t and encodes VP8.
+func (c *VP8Codec) EncodeBGRA(bgra []byte, srcW, srcH, maxW, maxH, fps int) ([]byte, error) {
+	if srcW < 2 || srcH < 2 || len(bgra) < srcW*srcH*4 {
+		return nil, errors.New("media: invalid BGRA frame")
+	}
+	dstW, dstH := FitDimensions(srcW, srcH, maxW, maxH)
+
+	enc := &c.screenEnc
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if err := enc.ensureLocked(dstW, dstH, fps, true); err != nil {
+		return nil, err
+	}
+	C.packed_scale_to_i420(
+		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(srcW), C.int(srcH), C.int(srcW*4),
+		2, 1, 0,
+		&enc.encImg,
+	)
+	return enc.encodeCurrentImgLocked()
+}
+
+// DecodeVP8 decodes a VP8 frame using the default peer decoder slot.
 func (c *VP8Codec) DecodeVP8(data []byte) (image.Image, error) {
+	return c.DecodeVP8ForPeer("__default__", data)
+}
+
+// DecodeVP8ForPeer decodes a VP8 frame using an isolated per-peer libvpx decoder
+// and returns a ping-pong *image.RGBA ready for zero-copy Fyne OpenGL upload.
+func (c *VP8Codec) DecodeVP8ForPeer(peerID string, data []byte) (image.Image, error) {
 	if len(data) == 0 {
 		return nil, errors.New("media: empty video frame")
 	}
-	// Interoperability fallback for PureGoCodec JPEG frames.
 	if len(data) >= 2 && data[0] == 0xff && data[1] == 0xd8 {
 		return jpeg.Decode(bytes.NewReader(data))
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.decInit {
+	if peerID == "" {
+		peerID = "__default__"
+	}
+	c.decMu.Lock()
+	if c.closed {
+		c.decMu.Unlock()
 		return nil, errors.New("media: VP8 decoder closed")
 	}
-	var w, h, ys, us, vs C.int
-	var yp, up, vp *C.uchar
-	rc := C.vpx_decode_to_i420(
-		&c.dec,
-		(*C.uchar)(unsafe.Pointer(&data[0])), C.size_t(len(data)),
-		&w, &h, &yp, &ys, &up, &us, &vp, &vs,
-	)
-	if rc != 0 {
-		return nil, fmt.Errorf("vpx_decode_to_i420 failed: %d", int(rc))
+	pd := c.peerDecs[peerID]
+	if pd == nil {
+		pd = &vp8PeerDecoder{}
+		c.peerDecs[peerID] = pd
 	}
-	defer C.free(unsafe.Pointer(yp))
-	defer C.free(unsafe.Pointer(up))
-	defer C.free(unsafe.Pointer(vp))
+	c.decMu.Unlock()
 
-	iw, ih := int(w), int(h)
-	cw, ch := (iw+1)/2, (ih+1)/2
-	ycbcr := &image.YCbCr{
-		Y:              C.GoBytes(unsafe.Pointer(yp), C.int(iw*ih)),
-		Cb:             C.GoBytes(unsafe.Pointer(up), C.int(cw*ch)),
-		Cr:             C.GoBytes(unsafe.Pointer(vp), C.int(cw*ch)),
-		YStride:        iw,
-		CStride:        cw,
-		SubsampleRatio: image.YCbCrSubsampleRatio420,
-		Rect:           image.Rect(0, 0, iw, ih),
-	}
-	return ycbcr, nil
+	return pd.decode(data)
 }
 
-func imageToI420(img image.Image, w, h int) (yPlane, uPlane, vPlane []byte) {
-	yPlane = make([]byte, w*h)
-	cw, ch := w/2, h/2
-	uPlane = make([]byte, cw*ch)
-	vPlane = make([]byte, cw*ch)
-	b := img.Bounds()
-	if ycbcr, ok := img.(*image.YCbCr); ok && ycbcr.SubsampleRatio == image.YCbCrSubsampleRatio420 {
-		for row := 0; row < h; row++ {
-			off := ycbcr.YOffset(b.Min.X, b.Min.Y+row)
-			copy(yPlane[row*w:(row+1)*w], ycbcr.Y[off:off+w])
-		}
-		for row := 0; row < ch; row++ {
-			off := ycbcr.COffset(b.Min.X, b.Min.Y+row*2)
-			copy(uPlane[row*cw:(row+1)*cw], ycbcr.Cb[off:off+cw])
-			copy(vPlane[row*cw:(row+1)*cw], ycbcr.Cr[off:off+cw])
-		}
-		return yPlane, uPlane, vPlane
+// BGRAFingerprint computes a fast strided 64-bit fingerprint over packed BGRA pixels.
+func BGRAFingerprint(bgra []byte, w, h int) uint64 {
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return 0
 	}
-	for row := 0; row < h; row++ {
-		for col := 0; col < w; col++ {
-			r, g, bl, _ := img.At(b.Min.X+col, b.Min.Y+row).RGBA()
+	return uint64(C.bgra_fingerprint((*C.uint8_t)(unsafe.Pointer(&bgra[0])), C.int(w), C.int(h), C.int(w*4)))
+}
+
+// ScaleBGRAToRGBA downscales packed BGRA directly into dst (*image.RGBA).
+func ScaleBGRAToRGBA(bgra []byte, srcW, srcH int, dst *image.RGBA) {
+	if dst == nil || srcW <= 0 || srcH <= 0 || len(bgra) < srcW*srcH*4 {
+		return
+	}
+	dw, dh := dst.Bounds().Dx(), dst.Bounds().Dy()
+	if dw <= 0 || dh <= 0 || len(dst.Pix) < dw*dh*4 {
+		return
+	}
+	C.bgra_scale_to_rgba(
+		(*C.uint8_t)(unsafe.Pointer(&bgra[0])),
+		C.int(srcW), C.int(srcH), C.int(srcW*4),
+		(*C.uint8_t)(unsafe.Pointer(&dst.Pix[0])),
+		C.int(dw), C.int(dh),
+	)
+}
+
+func fillGenericImageToVPX(img image.Image, dstW, dstH int, dst *C.vpx_image_t) {
+	b := img.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	yPlane := unsafe.Slice((*byte)(unsafe.Pointer(dst.planes[C.VPX_PLANE_Y])), int(dst.stride[C.VPX_PLANE_Y])*dstH)
+	uPlane := unsafe.Slice((*byte)(unsafe.Pointer(dst.planes[C.VPX_PLANE_U])), int(dst.stride[C.VPX_PLANE_U])*(dstH/2))
+	vPlane := unsafe.Slice((*byte)(unsafe.Pointer(dst.planes[C.VPX_PLANE_V])), int(dst.stride[C.VPX_PLANE_V])*(dstH/2))
+	ys := int(dst.stride[C.VPX_PLANE_Y])
+	us := int(dst.stride[C.VPX_PLANE_U])
+	vs := int(dst.stride[C.VPX_PLANE_V])
+
+	for row := 0; row < dstH; row++ {
+		sy := b.Min.Y + (row*srcH)/dstH
+		for col := 0; col < dstW; col++ {
+			sx := b.Min.X + (col*srcW)/dstW
+			r, g, bl, _ := img.At(sx, sy).RGBA()
 			yy, cb, cr := color.RGBToYCbCr(uint8(r>>8), uint8(g>>8), uint8(bl>>8))
-			yPlane[row*w+col] = yy
+			yPlane[row*ys+col] = yy
 			if row%2 == 0 && col%2 == 0 {
-				idx := (row/2)*cw + (col / 2)
-				uPlane[idx] = cb
-				vPlane[idx] = cr
+				uPlane[(row/2)*us+(col/2)] = cb
+				vPlane[(row/2)*vs+(col/2)] = cr
 			}
 		}
 	}
-	return yPlane, uPlane, vPlane
 }
 
 func newNativeCodecs() (AudioCodec, VideoCodec) {

@@ -37,17 +37,19 @@ type AppState struct {
 	CamEnabled         binding.Bool
 	ScreenEnabled      binding.Bool
 
-	mu               sync.RWMutex
-	sessions         []ChatSession
-	messages         map[string][]MessageItem
-	peers            map[string]PeerInfo
-	callParticipants map[string]CallParticipant
-	recentRooms      []RecentRoom
-	pendingDM        *PendingDMInvite
-	lastIncomingMsg  *MessageItem
-	lastToast        *ToastNotice
-	toastSeq         atomic.Int64
-	listeners        []func(ChangeTopic)
+	mu                  sync.RWMutex
+	sessions            []ChatSession
+	messages            map[string][]MessageItem
+	peers               map[string]PeerInfo
+	callParticipants    map[string]CallParticipant
+	lastSpeakerAddr     string
+	recentRooms         []RecentRoom
+	pendingDM           *PendingDMInvite
+	lastIncomingMsg     *MessageItem
+	lastToast           *ToastNotice
+	toastSeq            atomic.Int64
+	listeners           []func(ChangeTopic)
+	videoFrameListeners []func(peerAddr string, frame image.Image)
 }
 
 // NewAppState initializes all bindings and backing collections.
@@ -95,6 +97,27 @@ func (s *AppState) Subscribe(fn func(ChangeTopic)) {
 	s.mu.Unlock()
 }
 
+// SubscribeVideoFrames registers a lightweight callback invoked when a peer's video frame updates,
+// bypassing structural TopicCallPeers notifications.
+func (s *AppState) SubscribeVideoFrames(fn func(peerAddr string, frame image.Image)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.videoFrameListeners = append(s.videoFrameListeners, fn)
+	s.mu.Unlock()
+}
+
+func (s *AppState) notifyVideoFrame(peerAddr string, frame image.Image) {
+	s.mu.RLock()
+	ls := make([]func(string, image.Image), len(s.videoFrameListeners))
+	copy(ls, s.videoFrameListeners)
+	s.mu.RUnlock()
+	for _, fn := range ls {
+		fn(peerAddr, frame)
+	}
+}
+
 func (s *AppState) notify(topic ChangeTopic) {
 	s.mu.RLock()
 	ls := make([]func(ChangeTopic), len(s.listeners))
@@ -132,6 +155,7 @@ func (s *AppState) StartRoom(roomID, roomKey, roomHash string, isCreator bool, e
 	}
 	s.peers = make(map[string]PeerInfo)
 	s.callParticipants = make(map[string]CallParticipant)
+	s.lastSpeakerAddr = ""
 	s.pendingDM = nil
 	s.lastIncomingMsg = nil
 	s.mu.Unlock()
@@ -158,6 +182,8 @@ func (s *AppState) ResetForLeave() {
 	s.messages = make(map[string][]MessageItem)
 	s.peers = make(map[string]PeerInfo)
 	s.callParticipants = make(map[string]CallParticipant)
+	s.lastSpeakerAddr = ""
+	s.lastSpeakerAddr = ""
 	s.pendingDM = nil
 	s.lastIncomingMsg = nil
 	s.mu.Unlock()
@@ -479,6 +505,13 @@ func (s *AppState) PeersSnapshot() []PeerInfo {
 	return out
 }
 
+// LastSpeakerAddr returns the address of the most recent remote peer who spoke in the call.
+func (s *AppState) LastSpeakerAddr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastSpeakerAddr
+}
+
 // UpsertCallParticipant updates a call tile's media state.
 func (s *AppState) UpsertCallParticipant(p CallParticipant) {
 	if p.PeerAddr == "" {
@@ -488,10 +521,20 @@ func (s *AppState) UpsertCallParticipant(p CallParticipant) {
 		p.ShortAddr = ShortAddr(p.PeerAddr)
 	}
 	s.mu.Lock()
+	existing, ok := s.callParticipants[p.PeerAddr]
 	if !p.HasVideo && !p.IsScreen {
 		p.Frame = nil
-	} else if existing, ok := s.callParticipants[p.PeerAddr]; ok && p.Frame == nil {
+	} else if ok && p.Frame == nil {
 		p.Frame = existing.Frame
+	}
+	if p.IsScreen {
+		if ok && existing.IsScreen && existing.ScreenStartedAt > 0 {
+			p.ScreenStartedAt = existing.ScreenStartedAt
+		} else if p.ScreenStartedAt == 0 {
+			p.ScreenStartedAt = time.Now().UnixMilli()
+		}
+	} else {
+		p.ScreenStartedAt = 0
 	}
 	s.callParticipants[p.PeerAddr] = p
 	s.mu.Unlock()
@@ -499,23 +542,32 @@ func (s *AppState) UpsertCallParticipant(p CallParticipant) {
 }
 
 // UpdateCallParticipantFrame sets the latest decoded video frame for a call peer.
+// Subsequent frames for an already-visible video participant bypass TopicCallPeers
+// and dispatch directly to lightweight video frame subscribers.
 func (s *AppState) UpdateCallParticipantFrame(peerAddr string, frame image.Image) {
 	s.mu.Lock()
 	p, ok := s.callParticipants[peerAddr]
+	structural := false
 	if !ok {
 		p = CallParticipant{PeerAddr: peerAddr, ShortAddr: ShortAddr(peerAddr)}
+		structural = true
 	} else if !p.HasVideo && !p.IsScreen {
 		// Drop late-arriving video frames after the peer signaled camera/screen off.
 		s.mu.Unlock()
 		return
 	}
 	p.Frame = frame
-	if frame != nil && !p.IsScreen {
+	if frame != nil && !p.IsScreen && !p.HasVideo {
 		p.HasVideo = true
+		structural = true
 	}
 	s.callParticipants[peerAddr] = p
 	s.mu.Unlock()
-	s.notify(TopicCallPeers)
+	if structural {
+		s.notify(TopicCallPeers)
+		return
+	}
+	s.notifyVideoFrame(peerAddr, frame)
 }
 
 // SetCallParticipantSpeaking toggles the speaking ring for a peer.
@@ -525,6 +577,9 @@ func (s *AppState) SetCallParticipantSpeaking(peerAddr string, speaking bool) {
 	if !ok {
 		s.mu.Unlock()
 		return
+	}
+	if speaking && !p.IsLocal {
+		s.lastSpeakerAddr = peerAddr
 	}
 	if p.IsSpeaking == speaking {
 		s.mu.Unlock()
@@ -540,6 +595,9 @@ func (s *AppState) SetCallParticipantSpeaking(peerAddr string, speaking bool) {
 func (s *AppState) RemoveCallParticipant(peerAddr string) {
 	s.mu.Lock()
 	delete(s.callParticipants, peerAddr)
+	if s.lastSpeakerAddr == peerAddr {
+		s.lastSpeakerAddr = ""
+	}
 	s.mu.Unlock()
 	s.notify(TopicCallPeers)
 }
@@ -548,6 +606,7 @@ func (s *AppState) RemoveCallParticipant(peerAddr string) {
 func (s *AppState) ClearCallParticipants() {
 	s.mu.Lock()
 	s.callParticipants = make(map[string]CallParticipant)
+	s.lastSpeakerAddr = ""
 	s.mu.Unlock()
 	s.notify(TopicCallPeers)
 }

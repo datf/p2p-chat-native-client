@@ -4,15 +4,22 @@ package media
 
 import (
 	"errors"
-	"image"
 	"io"
 	"log"
 	"sync"
+	"time"
 
 	"go2tv.app/screencast/capture"
 )
 
-func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
+const screenStaticKeepalive = 2 * time.Second
+
+func hwStartScreen(
+	stopCh <-chan struct{},
+	getCfg func() VideoCaptureConfig,
+	forceKF func() bool,
+	onBGRA func(bgra []byte, srcW, srcH int),
+) error {
 	stream, err := capture.Open(&capture.Options{
 		StreamIndex:  0,
 		IncludeAudio: false,
@@ -31,7 +38,6 @@ func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
 	}
 
 	frameSize := w * h * 4
-	rect := image.Rect(0, 0, w, h)
 
 	var closeOnce sync.Once
 	closeStream := func() {
@@ -48,6 +54,12 @@ func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
 	go func() {
 		defer closeStream()
 
+		// Single reused capture buffer: zero heap allocations per frame.
+		rawBuf := make([]byte, frameSize)
+		var lastSent time.Time
+		var prevHash uint64
+		var hasHash bool
+
 		for {
 			select {
 			case <-stopCh:
@@ -55,8 +67,8 @@ func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
 			default:
 			}
 
-			buf := make([]byte, frameSize)
-			if _, err := io.ReadFull(stream, buf); err != nil {
+			// Always drain PipeWire/WGC/SCKit continuously to avoid producer stalls.
+			if _, err := io.ReadFull(stream, rawBuf); err != nil {
 				select {
 				case <-stopCh:
 					return
@@ -68,17 +80,27 @@ func hwStartScreen(stopCh <-chan struct{}, onImg func(image.Image)) error {
 				}
 			}
 
-			// screencast yields BGRA; image.RGBA expects RGBA.
-			for i := 0; i < frameSize; i += 4 {
-				buf[i], buf[i+2] = buf[i+2], buf[i]
+			cfg := DefaultVideoCaptureConfig()
+			if getCfg != nil {
+				cfg = getCfg().Sanitize()
+			}
+			minInterval := time.Second / time.Duration(max(cfg.ScreenMaxFPS, 1))
+			now := time.Now()
+			kfRequested := forceKF != nil && forceKF()
+			if !kfRequested && !lastSent.IsZero() && now.Sub(lastSent) < minInterval {
+				continue
 			}
 
-			if onImg != nil {
-				onImg(&image.RGBA{
-					Pix:    buf,
-					Stride: w * 4,
-					Rect:   rect,
-				})
+			hash := BGRAFingerprint(rawBuf, w, h)
+			if !kfRequested && hasHash && hash == prevHash && now.Sub(lastSent) < screenStaticKeepalive {
+				continue
+			}
+
+			prevHash = hash
+			hasHash = true
+			lastSent = now
+			if onBGRA != nil {
+				onBGRA(rawBuf, w, h)
 			}
 		}
 	}()

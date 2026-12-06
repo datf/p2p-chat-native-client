@@ -2,6 +2,8 @@ package ui
 
 import (
 	"fmt"
+	"image"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -21,9 +23,18 @@ type MediaStageCallbacks struct {
 	OnCameraMenu    func(anchor fyne.CanvasObject)
 	OnSwitchToChat  func()
 	OnLeaveCall     func()
+	GetPeerGain     func(peerAddr string) float64
+	OnSetPeerGain   func(peerAddr string, gain float64)
+	OnToggleMute    func(peerAddr string) float64
+	OnResetGain     func(peerAddr string)
+	GetPeerInfo     func(peerAddr string) *store.PeerInfo
+	OnStartDM       func(peerAddr string)
+	OnPeerDetails   func(peer store.PeerInfo)
+	OnEvictPeer     func(peer store.PeerInfo)
 }
 
-// MediaStageView renders the SFrame-encrypted A/V call participant grid and media controls.
+// MediaStageView renders the SFrame-encrypted A/V call stage with Presenter & Grid layouts,
+// pinning, per-tile Fit/Crop, per-peer volume popups, and coalesced GPU frame updates.
 type MediaStageView struct {
 	Root          fyne.CanvasObject
 	Grid          *fyne.Container
@@ -35,21 +46,43 @@ type MediaStageView struct {
 	ScreenBtn     *widget.Button
 	LeaveBtn      *widget.Button
 	SwitchChatBtn *widget.Button
+	PresenterBtn  *widget.Button
+	GridBtn       *widget.Button
+	UnpinBtn      *widget.Button
 	EpochLabel    *widget.Label
 	ScopeLabel    *widget.Label
-	tiles         map[string]*CallTile
+
+	win                fyne.Window
+	state              *store.AppState
+	cb                 MediaStageCallbacks
+	layoutMode         CallLayoutMode
+	pinnedPeerAddr     string
+	tileFitModes       map[string]VideoFitMode
+	tiles              map[string]*CallTile
+	lastParticipants   []store.CallParticipant
+	lastLayoutSig      string
+	stageArea          *fyne.Container
+	presenterContainer *fyne.Container
+	stripRow           *fyne.Container
+	stripScroll        *container.Scroll
 }
 
 // NewMediaStageView builds the A/V stage bound to store.AppState call bindings.
-func NewMediaStageView(state *store.AppState, mobile bool, cb MediaStageCallbacks) *MediaStageView {
-	tileSize := fyne.NewSize(210, 155)
-	if mobile {
-		tileSize = fyne.NewSize(155, 120)
-	}
+func NewMediaStageView(win fyne.Window, state *store.AppState, mobile bool, cb MediaStageCallbacks) *MediaStageView {
 	v := &MediaStageView{
-		Grid:  container.NewGridWrap(tileSize),
-		tiles: make(map[string]*CallTile),
+		win:          win,
+		state:        state,
+		cb:           cb,
+		layoutMode:   CallLayoutPresenter,
+		tileFitModes: make(map[string]VideoFitMode),
+		tiles:        make(map[string]*CallTile),
+		Grid:         container.New(&responsiveGridLayout{gap: gridGap}),
 	}
+
+	v.stripRow = container.New(&centeredStripLayout{gap: gridGap})
+	v.stripScroll = container.NewHScroll(v.stripRow)
+	v.presenterContainer = container.New(&presenterStageLayout{gap: gridGap})
+	v.stageArea = container.NewMax(v.presenterContainer)
 
 	v.ScopeLabel = widget.NewLabelWithStyle("SFrame E2EE Call", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	v.EpochLabel = widget.NewLabel("Epoch 0")
@@ -63,6 +96,19 @@ func NewMediaStageView(state *store.AppState, mobile bool, cb MediaStageCallback
 	if !mobile {
 		v.SwitchChatBtn.Hide()
 	}
+
+	v.PresenterBtn = widget.NewButton("Presenter", func() {
+		v.SetLayoutMode(CallLayoutPresenter)
+	})
+	v.GridBtn = widget.NewButton("Grid", func() {
+		v.SetLayoutMode(CallLayoutGrid)
+	})
+	v.UnpinBtn = widget.NewButtonWithIcon("Unpin", theme.CancelIcon(), func() {
+		v.SetPinnedPeer("")
+	})
+	v.UnpinBtn.Importance = widget.LowImportance
+	v.UnpinBtn.Hide()
+	v.syncLayoutButtons()
 
 	v.MicBtn = widget.NewButtonWithIcon("Mic", theme.VolumeUpIcon(), cb.OnToggleMic)
 	v.MicMenuBtn = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), nil)
@@ -93,7 +139,16 @@ func NewMediaStageView(state *store.AppState, mobile bool, cb MediaStageCallback
 	v.LeaveBtn = widget.NewButtonWithIcon("Hang Up", theme.MediaStopIcon(), cb.OnLeaveCall)
 	v.LeaveBtn.Importance = widget.DangerImportance
 
-	header := container.NewHBox(v.SwitchChatBtn, v.ScopeLabel, v.EpochLabel, layout.NewSpacer(), durLabel)
+	header := container.NewHBox(
+		v.SwitchChatBtn,
+		v.ScopeLabel,
+		v.EpochLabel,
+		layout.NewSpacer(),
+		v.UnpinBtn,
+		v.PresenterBtn,
+		v.GridBtn,
+		durLabel,
+	)
 	controls := container.NewHBox(
 		layout.NewSpacer(),
 		container.NewHBox(v.MicBtn, v.MicMenuBtn),
@@ -108,33 +163,284 @@ func NewMediaStageView(state *store.AppState, mobile bool, cb MediaStageCallback
 		container.NewVBox(header, widget.NewSeparator()),
 		container.NewVBox(widget.NewSeparator(), container.NewHScroll(controls)),
 		nil, nil,
-		container.NewScroll(v.Grid),
+		container.NewPadded(v.stageArea),
 	)
 	return v
 }
 
-// RefreshParticipants updates the call stage tiles without recreating unchanged tiles.
+// SetLayoutMode switches between Presenter (Stage) and Grid view modes.
+func (v *MediaStageView) SetLayoutMode(mode CallLayoutMode) {
+	if v.layoutMode == mode {
+		return
+	}
+	v.layoutMode = mode
+	v.syncLayoutButtons()
+	v.lastLayoutSig = ""
+	v.RefreshParticipants(v.lastParticipants)
+}
+
+// LayoutMode returns the active CallLayoutMode.
+func (v *MediaStageView) LayoutMode() CallLayoutMode {
+	return v.layoutMode
+}
+
+// TogglePin pins peerAddr on the Presenter stage, or unpins if already pinned.
+func (v *MediaStageView) TogglePin(peerAddr string) {
+	if v.pinnedPeerAddr == peerAddr {
+		v.SetPinnedPeer("")
+		return
+	}
+	v.SetPinnedPeer(peerAddr)
+}
+
+// SetPinnedPeer pins peerAddr (or clears pinning when empty) and switches to Presenter mode if pinning.
+func (v *MediaStageView) SetPinnedPeer(peerAddr string) {
+	v.pinnedPeerAddr = peerAddr
+	if peerAddr != "" && v.layoutMode != CallLayoutPresenter {
+		v.layoutMode = CallLayoutPresenter
+		v.syncLayoutButtons()
+	}
+	v.syncPinButton()
+	v.lastLayoutSig = ""
+	v.RefreshParticipants(v.lastParticipants)
+}
+
+// SetTileFitMode updates a peer tile's Fit/Crop display mode (default: VideoFitContain).
+func (v *MediaStageView) SetTileFitMode(peerAddr string, mode VideoFitMode) {
+	v.tileFitModes[peerAddr] = mode
+	if tile, ok := v.tiles[peerAddr]; ok {
+		tile.SetFitMode(mode)
+	}
+}
+
+// RefreshPeerGain updates the volume pill badge on peerAddr's tile if present.
+func (v *MediaStageView) RefreshPeerGain(peerAddr string, gain float64) {
+	if tile, ok := v.tiles[peerAddr]; ok {
+		tile.SetPeerGain(gain)
+	}
+}
+
+// UpdateTileFrame pushes a decoded video frame directly to peerAddr's tile with coalescing,
+// bypassing structural layout rebuilds.
+func (v *MediaStageView) UpdateTileFrame(peerAddr string, frame image.Image) {
+	if tile, ok := v.tiles[peerAddr]; ok {
+		tile.SetFrameAsync(frame)
+	}
+}
+
+// ResetForLeave clears per-tile UI state (pinning and Fit/Crop overrides).
+func (v *MediaStageView) ResetForLeave() {
+	v.pinnedPeerAddr = ""
+	clear(v.tileFitModes)
+	v.lastLayoutSig = ""
+	v.syncPinButton()
+}
+
+func (v *MediaStageView) syncLayoutButtons() {
+	if v.layoutMode == CallLayoutPresenter {
+		v.PresenterBtn.Importance = widget.HighImportance
+		v.GridBtn.Importance = widget.LowImportance
+	} else {
+		v.PresenterBtn.Importance = widget.LowImportance
+		v.GridBtn.Importance = widget.HighImportance
+	}
+	v.PresenterBtn.Refresh()
+	v.GridBtn.Refresh()
+}
+
+func (v *MediaStageView) syncPinButton() {
+	if v.pinnedPeerAddr != "" {
+		v.UnpinBtn.Show()
+	} else {
+		v.UnpinBtn.Hide()
+	}
+}
+
+// RefreshParticipants updates call stage tiles and only rebuilds container layouts
+// when participant membership, layout mode, pinned peer, or primary selection changes.
 func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipant) {
+	v.lastParticipants = append(v.lastParticipants[:0], participants...)
 	seen := make(map[string]bool, len(participants))
-	objs := make([]fyne.CanvasObject, 0, len(participants))
 	for _, p := range participants {
 		seen[p.PeerAddr] = true
 		tile, ok := v.tiles[p.PeerAddr]
 		if !ok {
-			tile = NewCallTile(p)
+			tile = v.newWiredTile(p)
 			v.tiles[p.PeerAddr] = tile
 		} else {
 			tile.SetParticipant(p)
 		}
-		objs = append(objs, tile)
+		if v.cb.GetPeerGain != nil && !p.IsLocal {
+			tile.SetPeerGain(v.cb.GetPeerGain(p.PeerAddr))
+		}
+		tile.SetPinned(v.pinnedPeerAddr != "" && v.pinnedPeerAddr == p.PeerAddr)
 	}
 	for addr := range v.tiles {
 		if !seen[addr] {
 			delete(v.tiles, addr)
+			delete(v.tileFitModes, addr)
 		}
 	}
+	if v.pinnedPeerAddr != "" && !seen[v.pinnedPeerAddr] {
+		v.pinnedPeerAddr = ""
+		v.syncPinButton()
+	}
+
+	if v.layoutMode == CallLayoutGrid {
+		v.applyGridLayout(participants)
+		return
+	}
+	v.applyPresenterLayout(participants)
+}
+
+func (v *MediaStageView) newWiredTile(p store.CallParticipant) *CallTile {
+	tile := NewCallTile(p)
+	if mode, ok := v.tileFitModes[p.PeerAddr]; ok {
+		tile.SetFitMode(mode)
+	}
+	addr := p.PeerAddr
+	tile.SetCallbacks(
+		func() { v.TogglePin(addr) },
+		func(pos fyne.Position) { v.openTileMenu(addr, pos) },
+	)
+	return tile
+}
+
+func (v *MediaStageView) applyGridLayout(participants []store.CallParticipant) {
+	var sig strings.Builder
+	sig.WriteString("grid:")
+	objs := make([]fyne.CanvasObject, 0, len(participants))
+	for _, p := range participants {
+		sig.WriteString(p.PeerAddr)
+		sig.WriteByte(',')
+		if tile, ok := v.tiles[p.PeerAddr]; ok {
+			objs = append(objs, tile)
+		}
+	}
+	if sig.String() == v.lastLayoutSig {
+		return
+	}
+	v.lastLayoutSig = sig.String()
 	v.Grid.Objects = objs
+	v.stageArea.Objects = []fyne.CanvasObject{v.Grid}
 	v.Grid.Refresh()
+	v.stageArea.Refresh()
+}
+
+func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipant) {
+	lastSpeaker := ""
+	if v.state != nil {
+		lastSpeaker = v.state.LastSpeakerAddr()
+	}
+	sel := ComputeStageSelection(participants, v.pinnedPeerAddr, lastSpeaker)
+	if sel.Primary == nil {
+		if v.lastLayoutSig == "presenter:empty" {
+			return
+		}
+		v.lastLayoutSig = "presenter:empty"
+		v.presenterContainer.Objects = nil
+		v.stripRow.Objects = nil
+		v.stageArea.Objects = []fyne.CanvasObject{v.presenterContainer}
+		v.presenterContainer.Refresh()
+		v.stageArea.Refresh()
+		return
+	}
+
+	var sig strings.Builder
+	sig.WriteString("presenter:")
+	sig.WriteString(sel.Primary.PeerAddr)
+	sig.WriteByte('|')
+	for _, sp := range sel.Strip {
+		sig.WriteString(sp.PeerAddr)
+		sig.WriteByte(',')
+	}
+	if sig.String() == v.lastLayoutSig {
+		return
+	}
+	v.lastLayoutSig = sig.String()
+
+	primaryTile := v.tiles[sel.Primary.PeerAddr]
+	if sel.IsSinglePane || len(sel.Strip) == 0 {
+		v.stripRow.Objects = nil
+		v.stripScroll.Hide()
+		v.presenterContainer.Objects = []fyne.CanvasObject{primaryTile}
+	} else {
+		stripObjs := make([]fyne.CanvasObject, 0, len(sel.Strip))
+		for _, sp := range sel.Strip {
+			if st, ok := v.tiles[sp.PeerAddr]; ok {
+				stripObjs = append(stripObjs, st)
+			}
+		}
+		v.stripRow.Objects = stripObjs
+		v.stripScroll.Show()
+		v.presenterContainer.Objects = []fyne.CanvasObject{primaryTile, v.stripScroll}
+	}
+	v.stageArea.Objects = []fyne.CanvasObject{v.presenterContainer}
+	v.stripRow.Refresh()
+	v.presenterContainer.Refresh()
+	v.stageArea.Refresh()
+}
+
+func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
+	tile, ok := v.tiles[peerAddr]
+	if !ok {
+		return
+	}
+	p := tile.participant
+	subtitle := ""
+	var peerInfo *store.PeerInfo
+	if p.IsLocal {
+		subtitle = "You"
+	} else if p.IsScreen {
+		subtitle = "Shared Screen"
+	} else if v.cb.GetPeerInfo != nil {
+		if pi := v.cb.GetPeerInfo(peerAddr); pi != nil {
+			peerInfo = pi
+			if pi.IsDirect {
+				subtitle = "Direct P2P"
+			} else {
+				subtitle = "Relayed Peer"
+			}
+		}
+	}
+	ShowPeerContextPopUp(v.win, pos, PeerContextMenuTarget{
+		PeerAddr:   p.PeerAddr,
+		ShortAddr:  p.ShortAddr,
+		Subtitle:   subtitle,
+		IsLocal:    p.IsLocal,
+		InCallTile: true,
+		HasVideo:   p.HasVideo || p.IsScreen,
+		IsPinned:   v.pinnedPeerAddr == p.PeerAddr,
+		FitMode:    tile.FitMode(),
+		PeerInfo:   peerInfo,
+	}, PeerContextMenuCallbacks{
+		GetPeerGain: v.cb.GetPeerGain,
+		OnSetPeerGain: func(addr string, gain float64) {
+			if v.cb.OnSetPeerGain != nil {
+				v.cb.OnSetPeerGain(addr, gain)
+			}
+			v.RefreshPeerGain(addr, gain)
+		},
+		OnToggleMute: func(addr string) float64 {
+			if v.cb.OnToggleMute != nil {
+				g := v.cb.OnToggleMute(addr)
+				v.RefreshPeerGain(addr, g)
+				return g
+			}
+			return 1.0
+		},
+		OnResetGain: func(addr string) {
+			if v.cb.OnResetGain != nil {
+				v.cb.OnResetGain(addr)
+			}
+			v.RefreshPeerGain(addr, 1.0)
+		},
+		OnTogglePin:   v.TogglePin,
+		OnSetFitMode:  v.SetTileFitMode,
+		OnStartDM:     v.cb.OnStartDM,
+		OnPeerDetails: v.cb.OnPeerDetails,
+		OnEvictPeer:   v.cb.OnEvictPeer,
+	})
 }
 
 // UpdateControls refreshes button importance and call scope badges.

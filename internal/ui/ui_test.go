@@ -4,10 +4,12 @@ import (
 	"image"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
@@ -96,12 +98,19 @@ func TestHeadlessUIWelcomeWorkspaceChatEvictionAndDebug(t *testing.T) {
 		t.Fatal("expected 1:1 DM composer to remain enabled after group eviction")
 	}
 
-	// 6. MediaStage renders participants.
+	// 6. MediaStage renders participants in Presenter mode (default) and Grid mode.
 	st.UpsertCallParticipant(store.CallParticipant{
 		PeerAddr:   "peer-bob-abcdef12",
 		ShortAddr:  "peer-bob",
 		HasAudio:   true,
 		IsSpeaking: true,
+	})
+	time.Sleep(30 * time.Millisecond)
+	if len(shell.MediaStage.presenterContainer.Objects) == 0 {
+		t.Fatal("expected MediaStage Presenter stage to render participant tile")
+	}
+	fyne.Do(func() {
+		shell.MediaStage.SetLayoutMode(CallLayoutGrid)
 	})
 	time.Sleep(30 * time.Millisecond)
 	if len(shell.MediaStage.Grid.Objects) == 0 {
@@ -298,5 +307,83 @@ func TestNotificationsGatedOnWindowFocusAndCrossScope(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	if got := getNotifs(); len(got) != 2 {
 		t.Fatalf("expected SelectSession not to re-notify, got %v", got)
+	}
+}
+
+func TestCallTileFitCropAndFrameCoalescing(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	frame1 := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	frame2 := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	tile := NewCallTile(store.CallParticipant{
+		PeerAddr:  "peer-video-1",
+		ShortAddr: "peer-vid",
+		HasVideo:  true,
+		Frame:     frame1,
+	})
+	r := tile.CreateRenderer().(*callTileRenderer)
+	defer r.Destroy()
+
+	// Default must be Fit (ImageFillContain) + GPU ImageScaleFastest, never ImageFillStretch.
+	if r.img.FillMode != canvas.ImageFillContain {
+		t.Fatalf("default FillMode = %v, want ImageFillContain", r.img.FillMode)
+	}
+	if r.img.ScaleMode != canvas.ImageScaleFastest {
+		t.Fatalf("default ScaleMode = %v, want ImageScaleFastest", r.img.ScaleMode)
+	}
+
+	// Simulate secondary tap -> toggle Fit <-> Crop.
+	secondaryTapped := false
+	tile.SetCallbacks(nil, func(pos fyne.Position) {
+		secondaryTapped = true
+		if tile.FitMode() == VideoFitContain {
+			tile.SetFitMode(VideoFitCover)
+		} else {
+			tile.SetFitMode(VideoFitContain)
+		}
+	})
+	tile.TappedSecondary(&fyne.PointEvent{AbsolutePosition: fyne.NewPos(50, 50)})
+	if !secondaryTapped || r.img.FillMode != canvas.ImageFillCover {
+		t.Fatalf("expected secondary tap to switch to ImageFillCover, got tapped=%v fill=%v", secondaryTapped, r.img.FillMode)
+	}
+	tile.TappedSecondary(&fyne.PointEvent{AbsolutePosition: fyne.NewPos(50, 50)})
+	if r.img.FillMode != canvas.ImageFillContain {
+		t.Fatalf("expected second secondary tap to restore ImageFillContain, got %v", r.img.FillMode)
+	}
+
+	// Verify UpdateCallParticipantFrame delivers subsequent frames via SubscribeVideoFrames
+	// without firing TopicCallPeers, and still drops late frames after camera off.
+	st := store.NewAppState()
+	var topicCount atomic.Int32
+	var frameCount atomic.Int32
+	st.Subscribe(func(topic store.ChangeTopic) {
+		if topic == store.TopicCallPeers {
+			topicCount.Add(1)
+		}
+	})
+	st.SubscribeVideoFrames(func(peerAddr string, f image.Image) {
+		if peerAddr == "peer-video-1" && f != nil {
+			frameCount.Add(1)
+		}
+	})
+
+	st.UpsertCallParticipant(store.CallParticipant{PeerAddr: "peer-video-1", HasVideo: true})
+	afterUpsertTopics := topicCount.Load()
+
+	st.UpdateCallParticipantFrame("peer-video-1", frame1)
+	st.UpdateCallParticipantFrame("peer-video-1", frame2)
+	if topicCount.Load() != afterUpsertTopics {
+		t.Fatalf("expected subsequent frames not to fire TopicCallPeers: got %d, want %d", topicCount.Load(), afterUpsertTopics)
+	}
+	if frameCount.Load() != 2 {
+		t.Fatalf("expected 2 video frame notifications, got %d", frameCount.Load())
+	}
+
+	// Turn camera off -> late frame must be dropped!
+	st.UpsertCallParticipant(store.CallParticipant{PeerAddr: "peer-video-1", HasVideo: false, IsScreen: false})
+	st.UpdateCallParticipantFrame("peer-video-1", frame1)
+	if frameCount.Load() != 2 {
+		t.Fatalf("expected late frame after camera off to be dropped, got frameCount=%d", frameCount.Load())
 	}
 }

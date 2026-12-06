@@ -23,6 +23,10 @@ import (
 
 type audioPlayer interface {
 	Write(pcm []byte) (int, error)
+	WritePeer(peerID string, pcm []byte) error
+	SetPeerGain(peerID string, gain float64)
+	SetOutputMuted(muted bool)
+	RemovePeer(peerID string)
 	Close() error
 }
 
@@ -170,19 +174,31 @@ func hwStartMic(deviceID string, stopCh <-chan struct{}, onPCM func(pcm []byte, 
 	return nil
 }
 
-func hwStartCamera(deviceID string, stopCh <-chan struct{}, onImg func(image.Image)) error {
+func hwStartCamera(deviceID string, cfg VideoCaptureConfig, stopCh <-chan struct{}, onImg func(image.Image)) error {
+	cfg = cfg.Sanitize()
 	stream, err := mediadevices.GetUserMedia(mediadevices.MediaStreamConstraints{
 		Video: func(c *mediadevices.MediaTrackConstraints) {
 			if deviceID != "" && deviceID != "default" {
 				c.DeviceID = prop.String(deviceID)
 			}
-			c.Width = prop.Int(480)
-			c.Height = prop.Int(360)
-			c.FrameRate = prop.Float(15)
+			c.Width = prop.Int(cfg.CamWidth)
+			c.Height = prop.Int(cfg.CamHeight)
+			c.FrameRate = prop.Float(float64(cfg.CamFPS))
 		},
 	})
 	if err != nil {
-		return err
+		// Some V4L2/MediaFoundation cameras reject non-native modes; retry unconstrained
+		// and let the encoder cap resolution and frame rate cleanly.
+		stream, err = mediadevices.GetUserMedia(mediadevices.MediaStreamConstraints{
+			Video: func(c *mediadevices.MediaTrackConstraints) {
+				if deviceID != "" && deviceID != "default" {
+					c.DeviceID = prop.String(deviceID)
+				}
+			},
+		})
+		if err != nil {
+			return err
+		}
 	}
 	return runVideoStreamLoop(stream, stopCh, onImg)
 }
@@ -261,12 +277,12 @@ func isPrintableASCII(s string) bool {
 // Keep unused import check satisfied when driver package is referenced.
 var _ = driver.StateClosed
 
-// malgoPlayer provides thread-safe cross-platform S16LE 48kHz mono audio playback via miniaudio.
+// malgoPlayer provides thread-safe cross-platform S16LE 48kHz mono multi-peer audio playback via miniaudio.
 type malgoPlayer struct {
 	ctx    *malgo.AllocatedContext
 	device *malgo.Device
+	mixer  *PCMMixer
 	mu     sync.Mutex
-	buffer []byte
 	closed bool
 }
 
@@ -298,24 +314,13 @@ func newAudioPlayer(targetDeviceID string) (audioPlayer, error) {
 		}
 	}
 
-	p := &malgoPlayer{ctx: ctx}
+	p := &malgoPlayer{
+		ctx:   ctx,
+		mixer: NewPCMMixer(),
+	}
 	callbacks := malgo.DeviceCallbacks{
 		Data: func(pOutputSample, _ []byte, _ uint32) {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			needed := len(pOutputSample)
-			if len(p.buffer) >= needed {
-				copy(pOutputSample, p.buffer[:needed])
-				p.buffer = p.buffer[needed:]
-			} else if len(p.buffer) > 0 {
-				copy(pOutputSample, p.buffer)
-				for i := len(p.buffer); i < needed; i++ {
-					pOutputSample[i] = 0
-				}
-				p.buffer = p.buffer[:0]
-			} else {
-				clear(pOutputSample)
-			}
+			p.mixer.ReadMixed(pOutputSample)
 		},
 	}
 
@@ -337,22 +342,33 @@ func (p *malgoPlayer) Write(pcm []byte) (int, error) {
 	if len(pcm) == 0 {
 		return 0, nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return 0, io.ErrClosedPipe
+	if err := p.WritePeer("__default__", pcm); err != nil {
+		return 0, err
 	}
-	const maxBufferSize = 480000 // ~5s @ 48kHz mono S16LE
-	if len(p.buffer)+len(pcm) > maxBufferSize {
-		drop := (len(p.buffer) + len(pcm)) - maxBufferSize
-		if drop < len(p.buffer) {
-			p.buffer = p.buffer[drop:]
-		} else {
-			p.buffer = p.buffer[:0]
-		}
-	}
-	p.buffer = append(p.buffer, pcm...)
 	return len(pcm), nil
+}
+
+func (p *malgoPlayer) WritePeer(peerID string, pcm []byte) error {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return io.ErrClosedPipe
+	}
+	p.mixer.WritePeer(peerID, pcm)
+	return nil
+}
+
+func (p *malgoPlayer) SetPeerGain(peerID string, gain float64) {
+	p.mixer.SetGain(peerID, gain)
+}
+
+func (p *malgoPlayer) SetOutputMuted(muted bool) {
+	p.mixer.SetOutputMuted(muted)
+}
+
+func (p *malgoPlayer) RemovePeer(peerID string) {
+	p.mixer.RemovePeer(peerID)
 }
 
 func (p *malgoPlayer) Close() error {
@@ -362,7 +378,6 @@ func (p *malgoPlayer) Close() error {
 		return nil
 	}
 	p.closed = true
-	p.buffer = nil
 	dev := p.device
 	ctx := p.ctx
 	p.device = nil

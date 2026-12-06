@@ -17,8 +17,10 @@ type SidebarCallbacks struct {
 	OnToggleCall    func()
 	OnStartDM       func(peerAddr string)
 	OnPeerDetails   func(peer store.PeerInfo)
-	OnToggleMute    func(peerAddr string)
-	IsPeerMuted     func(peerAddr string) bool
+	GetPeerGain     func(peerAddr string) float64
+	OnSetPeerGain   func(peerAddr string, gain float64)
+	OnToggleMute    func(peerAddr string) float64
+	OnResetGain     func(peerAddr string)
 	OnEvictPeer     func(peer store.PeerInfo)
 }
 
@@ -150,36 +152,27 @@ func (s *SidebarView) showPeerContextMenu(anchor fyne.CanvasObject, peer store.P
 	if s.win == nil {
 		return
 	}
-	muteLabel := "Mute Audio"
-	if s.cb.IsPeerMuted != nil && s.cb.IsPeerMuted(peer.Address) {
-		muteLabel = "Unmute Audio"
+	subtitle := "Relayed Peer"
+	if peer.IsDirect {
+		subtitle = "Direct P2P"
 	}
-	menu := fyne.NewMenu("",
-		fyne.NewMenuItem("Direct Message", func() {
-			if s.cb.OnStartDM != nil {
-				s.cb.OnStartDM(peer.Address)
-			}
-		}),
-		fyne.NewMenuItem("Peer Details", func() {
-			if s.cb.OnPeerDetails != nil {
-				s.cb.OnPeerDetails(peer)
-			}
-		}),
-		fyne.NewMenuItem(muteLabel, func() {
-			if s.cb.OnToggleMute != nil {
-				s.cb.OnToggleMute(peer.Address)
-			}
-		}),
-		fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem("Evict Member", func() {
-			if s.cb.OnEvictPeer != nil {
-				s.cb.OnEvictPeer(peer)
-			}
-		}),
-	)
+	peerCopy := peer
 	pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(anchor)
 	pos.Y += anchor.Size().Height
-	widget.ShowPopUpMenuAtPosition(menu, s.win.Canvas(), pos)
+	ShowPeerContextPopUp(s.win, pos, PeerContextMenuTarget{
+		PeerAddr:  peer.Address,
+		ShortAddr: peer.ShortAddr,
+		Subtitle:  subtitle,
+		PeerInfo:  &peerCopy,
+	}, PeerContextMenuCallbacks{
+		GetPeerGain:   s.cb.GetPeerGain,
+		OnSetPeerGain: s.cb.OnSetPeerGain,
+		OnToggleMute:  s.cb.OnToggleMute,
+		OnResetGain:   s.cb.OnResetGain,
+		OnStartDM:     s.cb.OnStartDM,
+		OnPeerDetails: s.cb.OnPeerDetails,
+		OnEvictPeer:   s.cb.OnEvictPeer,
+	})
 }
 
 // RefreshSessions updates the group room unread badge and 1:1 DM list from the sessions snapshot.

@@ -82,14 +82,15 @@ type MessageItem struct {
 
 // CallParticipant tracks a participant rendered on the MediaStage.
 type CallParticipant struct {
-	PeerAddr   string
-	ShortAddr  string
-	IsLocal    bool
-	HasAudio   bool
-	HasVideo   bool
-	IsScreen   bool
-	IsSpeaking bool
-	Frame      image.Image
+	PeerAddr        string
+	ShortAddr       string
+	IsLocal         bool
+	HasAudio        bool
+	HasVideo        bool
+	IsScreen        bool
+	IsSpeaking      bool
+	ScreenStartedAt int64 // UnixMilli when IsScreen transitioned false->true (FIFO tie-breaker)
+	Frame           image.Image
 }
 
 // ReceivedCallFrame captures a decrypted SFrame media frame for test/telemetry inspection.
