@@ -27,15 +27,15 @@ type PeerContextMenuTarget struct {
 
 // PeerContextMenuCallbacks handles interactive actions inside ShowPeerContextPopUp.
 type PeerContextMenuCallbacks struct {
-	GetPeerGain    func(peerAddr string) float64
-	OnSetPeerGain  func(peerAddr string, gain float64)
-	OnToggleMute   func(peerAddr string) float64
-	OnResetGain    func(peerAddr string)
-	OnTogglePin    func(peerAddr string)
-	OnSetFitMode   func(peerAddr string, mode VideoFitMode)
-	OnStartDM      func(peerAddr string)
-	OnPeerDetails  func(peer store.PeerInfo)
-	OnEvictPeer    func(peer store.PeerInfo)
+	GetPeerGain   func(peerAddr string) float64
+	OnSetPeerGain func(peerAddr string, gain float64)
+	OnToggleMute  func(peerAddr string) float64
+	OnResetGain   func(peerAddr string)
+	OnTogglePin   func(peerAddr string)
+	OnSetFitMode  func(peerAddr string, mode VideoFitMode)
+	OnStartDM     func(peerAddr string)
+	OnPeerDetails func(peer store.PeerInfo)
+	OnEvictPeer   func(peer store.PeerInfo)
 }
 
 // ShowPeerContextPopUp renders a rich interactive popup with per-peer 0–200% volume slider,

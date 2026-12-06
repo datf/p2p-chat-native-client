@@ -37,7 +37,7 @@ vet:
 	$(GO) vet ./...
 
 fmt-check:
-	@unformatted="$$(gofmt -l .)"; \
+	@unformatted="$$(gofmt -l . | grep -v '^vendor/' || true)"; \
 	if [ -n "$$unformatted" ]; then \
 		echo "ERROR: unformatted Go files:"; \
 		echo "$$unformatted"; \
