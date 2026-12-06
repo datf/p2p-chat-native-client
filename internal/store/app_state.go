@@ -44,6 +44,7 @@ type AppState struct {
 	callParticipants map[string]CallParticipant
 	recentRooms      []RecentRoom
 	pendingDM        *PendingDMInvite
+	lastIncomingMsg  *MessageItem
 	lastToast        *ToastNotice
 	toastSeq         atomic.Int64
 	listeners        []func(ChangeTopic)
@@ -132,6 +133,7 @@ func (s *AppState) StartRoom(roomID, roomKey, roomHash string, isCreator bool, e
 	s.peers = make(map[string]PeerInfo)
 	s.callParticipants = make(map[string]CallParticipant)
 	s.pendingDM = nil
+	s.lastIncomingMsg = nil
 	s.mu.Unlock()
 
 	_ = s.RoomID.Set(roomID)
@@ -157,6 +159,7 @@ func (s *AppState) ResetForLeave() {
 	s.peers = make(map[string]PeerInfo)
 	s.callParticipants = make(map[string]CallParticipant)
 	s.pendingDM = nil
+	s.lastIncomingMsg = nil
 	s.mu.Unlock()
 
 	_ = s.InRoom.Set(false)
@@ -323,6 +326,10 @@ func (s *AppState) AppendMessage(item MessageItem) {
 		}
 	}
 	s.messages[item.ScopeID] = append(list, item)
+	if !item.IsSelf && item.Kind != MessageSystem {
+		cp := item
+		s.lastIncomingMsg = &cp
+	}
 	unreadChanged := false
 	if item.ScopeID != activeID && item.Kind != MessageSystem && !item.IsSelf {
 		for i := range s.sessions {
@@ -388,6 +395,18 @@ func (s *AppState) MessagesSnapshot(scopeID string) []MessageItem {
 	return out
 }
 
+// LastIncomingMessage returns a copy of the most recently appended non-self,
+// non-system message across all scopes (group and DMs), or nil if none.
+func (s *AppState) LastIncomingMessage() *MessageItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastIncomingMsg == nil {
+		return nil
+	}
+	cp := *s.lastIncomingMsg
+	return &cp
+}
+
 // UpsertPeer inserts or updates a peer in the room roster.
 func (s *AppState) UpsertPeer(p PeerInfo) {
 	if p.Address == "" {
@@ -430,6 +449,24 @@ func (s *AppState) RemovePeer(addr string) {
 	}
 }
 
+// MarkPeerDirect updates the direct overlay status of an existing room peer
+// without adding non-room overlay peers to the room roster.
+func (s *AppState) MarkPeerDirect(addr string, direct bool) {
+	if addr == "" {
+		return
+	}
+	s.mu.Lock()
+	existing, ok := s.peers[addr]
+	if !ok || existing.IsDirect == direct {
+		s.mu.Unlock()
+		return
+	}
+	existing.IsDirect = direct
+	s.peers[addr] = existing
+	s.mu.Unlock()
+	s.notify(TopicPeers)
+}
+
 // PeersSnapshot returns room peers sorted deterministically by address.
 func (s *AppState) PeersSnapshot() []PeerInfo {
 	s.mu.RLock()
@@ -451,7 +488,9 @@ func (s *AppState) UpsertCallParticipant(p CallParticipant) {
 		p.ShortAddr = ShortAddr(p.PeerAddr)
 	}
 	s.mu.Lock()
-	if existing, ok := s.callParticipants[p.PeerAddr]; ok && p.Frame == nil {
+	if !p.HasVideo && !p.IsScreen {
+		p.Frame = nil
+	} else if existing, ok := s.callParticipants[p.PeerAddr]; ok && p.Frame == nil {
 		p.Frame = existing.Frame
 	}
 	s.callParticipants[p.PeerAddr] = p
@@ -465,9 +504,15 @@ func (s *AppState) UpdateCallParticipantFrame(peerAddr string, frame image.Image
 	p, ok := s.callParticipants[peerAddr]
 	if !ok {
 		p = CallParticipant{PeerAddr: peerAddr, ShortAddr: ShortAddr(peerAddr)}
+	} else if !p.HasVideo && !p.IsScreen {
+		// Drop late-arriving video frames after the peer signaled camera/screen off.
+		s.mu.Unlock()
+		return
 	}
 	p.Frame = frame
-	p.HasVideo = frame != nil
+	if frame != nil && !p.IsScreen {
+		p.HasVideo = true
+	}
 	s.callParticipants[peerAddr] = p
 	s.mu.Unlock()
 	s.notify(TopicCallPeers)

@@ -404,3 +404,41 @@ func TestThreePeerSFrameCallAndEvictionRevocation(t *testing.T) {
 		t.Fatal("expected alice <-> bob secondary call PC to remain connected after charlie eviction")
 	}
 }
+
+func TestHandlePeerJoinedDoesNotLeakOverlayPeersIntoRoomRoster(t *testing.T) {
+	st, mgr := newTestPeer(t, 0x41, "")
+	if err := mgr.CreateRoom(); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	roomID, _ := st.RoomID.Get()
+
+	// Overlay peer from an unrelated room connects via HyParView / gateway mesh.
+	stranger := "stranger-peer-other-room-0001"
+	memberB := "room-member-peer-b-0002"
+	memberC := "room-member-peer-c-0003"
+
+	mgr.handlePeerJoined(stranger)
+	mgr.handlePeerJoined(memberB)
+	mgr.handlePeerJoined(memberC)
+	if peers := st.PeersSnapshot(); len(peers) != 0 {
+		t.Fatalf("handlePeerJoined leaked overlay peers into room roster: %+v", peers)
+	}
+
+	// Only peers discovered in the active roomID are added to the room roster.
+	mgr.handleChannelDiscovered("unrelated-room-999", stranger)
+	if peers := st.PeersSnapshot(); len(peers) != 0 {
+		t.Fatalf("handleChannelDiscovered for unrelated room leaked peer: %+v", peers)
+	}
+
+	mgr.handleChannelDiscovered(roomID, memberB)
+	mgr.handleChannelDiscovered(roomID, memberC)
+	peers := st.PeersSnapshot()
+	if len(peers) != 2 {
+		t.Fatalf("expected 2 room peers, got %d (%+v)", len(peers), peers)
+	}
+	for _, p := range peers {
+		if p.Address == stranger {
+			t.Fatalf("stranger leaked into room roster: %+v", peers)
+		}
+	}
+}

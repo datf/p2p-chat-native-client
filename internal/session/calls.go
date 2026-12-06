@@ -193,8 +193,10 @@ func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 		m.med.StopMic()
 	}
 	if opts.Video {
+		var lastFrameAt time.Time
 		_ = m.med.StartCamera(func(img image.Image, encoded []byte) {
-			_ = mediaTr.WriteVideoFrame(scopeID, encoded, 33*time.Millisecond)
+			dur := nextVideoFrameDuration(&lastFrameAt)
+			_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
 			if selfAddr != "" && img != nil {
 				m.state.UpdateCallParticipantFrame(selfAddr, img)
 			}
@@ -203,8 +205,10 @@ func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 		m.med.StopCamera()
 	}
 	if opts.Screen {
+		var lastFrameAt time.Time
 		_ = m.med.StartScreenShare(func(img image.Image, encoded []byte) {
-			_ = mediaTr.WriteVideoFrame(scopeID, encoded, 33*time.Millisecond)
+			dur := nextVideoFrameDuration(&lastFrameAt)
+			_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
 			if selfAddr != "" && img != nil {
 				m.state.UpdateCallParticipantFrame(selfAddr, img)
 			}
@@ -212,6 +216,23 @@ func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 	} else {
 		m.med.StopScreenShare()
 	}
+}
+
+func nextVideoFrameDuration(last *time.Time) time.Duration {
+	now := time.Now()
+	if last.IsZero() {
+		*last = now
+		return 66 * time.Millisecond
+	}
+	dur := now.Sub(*last)
+	*last = now
+	if dur < 16*time.Millisecond {
+		return 16 * time.Millisecond
+	}
+	if dur > 200*time.Millisecond {
+		return 200 * time.Millisecond
+	}
+	return dur
 }
 
 func (m *Manager) handleCallPresence(scopeID string, isDM bool, from string, payload *cot.CallPresencePayload) {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -76,6 +77,13 @@ type AppShell struct {
 	lastToastID          int64
 	lastNotifiedMsgID    string
 	suppressModalDialogs bool
+	windowFocused        atomic.Bool
+	notifyFn             func(title, body string)
+}
+
+// SetWindowFocused records whether the application window is currently in the foreground.
+func (s *AppShell) SetWindowFocused(focused bool) {
+	s.windowFocused.Store(focused)
 }
 
 // UISnapshot captures observable Fyne widget state for headless E2E assertions.
@@ -148,6 +156,15 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 		onQuit:               opts.OnQuit,
 		darkMode:             true,
 		notificationsEnabled: true,
+	}
+	sh.windowFocused.Store(true)
+	if app != nil && app.Lifecycle() != nil {
+		app.Lifecycle().SetOnEnteredForeground(func() {
+			sh.windowFocused.Store(true)
+		})
+		app.Lifecycle().SetOnExitedForeground(func() {
+			sh.windowFocused.Store(false)
+		})
 	}
 	sh.loadPreferences()
 	sh.applyTheme()
@@ -263,6 +280,7 @@ func (s *AppShell) applyTrayBehavior() {
 	}
 	menu := fyne.NewMenu("Cotilla",
 		fyne.NewMenuItem("Show Cotilla", func() {
+			s.windowFocused.Store(true)
 			s.Win.Show()
 			s.Win.RequestFocus()
 		}),
@@ -277,6 +295,7 @@ func (s *AppShell) applyTrayBehavior() {
 	s.tray.Show(menu)
 	s.trayActive = true
 	s.Win.SetCloseIntercept(func() {
+		s.windowFocused.Store(false)
 		s.Win.Hide()
 	})
 }
@@ -301,7 +320,14 @@ func (s *AppShell) setupBackNavigation() {
 }
 
 func (s *AppShell) notify(title, body string) {
-	if !s.notificationsEnabled || s.suppressModalDialogs || s.App == nil {
+	if !s.notificationsEnabled || s.suppressModalDialogs || s.windowFocused.Load() {
+		return
+	}
+	if s.notifyFn != nil {
+		s.notifyFn(title, body)
+		return
+	}
+	if s.App == nil {
 		return
 	}
 	s.App.SendNotification(fyne.NewNotification(title, body))
@@ -561,16 +587,13 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 		scope, _ := s.State.ActiveSessionID.Get()
 		msgs := s.State.MessagesSnapshot(scope)
 		s.ChatFeed.RefreshMessages(msgs)
-		if len(msgs) > 0 {
-			last := msgs[len(msgs)-1]
-			if !last.IsSelf && last.Kind != store.MessageSystem && last.ID != "" && last.ID != s.lastNotifiedMsgID {
-				s.lastNotifiedMsgID = last.ID
-				body := last.Text
-				if last.Kind == store.MessageAttachment {
-					body = "Shared file: " + last.FileName
-				}
-				s.notify("Message from "+last.ShortAuthor, body)
+		if last := s.State.LastIncomingMessage(); last != nil && last.ID != "" && last.ID != s.lastNotifiedMsgID {
+			s.lastNotifiedMsgID = last.ID
+			body := last.Text
+			if last.Kind == store.MessageAttachment {
+				body = "Shared file: " + last.FileName
 			}
+			s.notify("Message from "+last.ShortAuthor, body)
 		}
 	case store.TopicPeers:
 		s.Sidebar.RefreshPeers(s.State.PeersSnapshot())

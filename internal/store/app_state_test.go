@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"image"
 	"testing"
 	"time"
 
@@ -79,5 +80,72 @@ func TestAppStateRoomAndDMSessions(t *testing.T) {
 	s.ResetForLeave()
 	if inRoom, _ := s.InRoom.Get(); inRoom {
 		t.Fatal("expected InRoom=false after ResetForLeave")
+	}
+}
+
+func TestAppStateCallCameraOffPeerDirectAndLastIncomingMessage(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	s := NewAppState()
+	s.StartRoom("room-1", "key-1", "#room=room-1&key=key-1", true, 1)
+
+	// 1. Camera-off clears stale Frame and drops late-arriving frames.
+	frame := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	s.UpsertCallParticipant(CallParticipant{
+		PeerAddr: "peer-a",
+		HasAudio: true,
+		HasVideo: true,
+	})
+	s.UpdateCallParticipantFrame("peer-a", frame)
+	if snap := s.CallParticipantsSnapshot(); len(snap) != 1 || snap[0].Frame == nil {
+		t.Fatalf("expected Frame to be set while HasVideo=true, got %+v", snap)
+	}
+
+	s.UpsertCallParticipant(CallParticipant{
+		PeerAddr: "peer-a",
+		HasAudio: true,
+		HasVideo: false,
+		IsScreen: false,
+	})
+	if snap := s.CallParticipantsSnapshot(); len(snap) != 1 || snap[0].Frame != nil {
+		t.Fatalf("expected Frame to be cleared when HasVideo=false && IsScreen=false, got %+v", snap)
+	}
+
+	// Late frame after camera-off must be dropped and not re-enable HasVideo.
+	s.UpdateCallParticipantFrame("peer-a", frame)
+	if snap := s.CallParticipantsSnapshot(); len(snap) != 1 || snap[0].Frame != nil || snap[0].HasVideo {
+		t.Fatalf("expected late frame after camera-off to be dropped, got %+v", snap)
+	}
+
+	// 2. MarkPeerDirect must NOT insert unknown overlay peers into room roster.
+	s.MarkPeerDirect("stranger-other-room", true)
+	if len(s.PeersSnapshot()) != 0 {
+		t.Fatalf("MarkPeerDirect inserted unknown peer: %+v", s.PeersSnapshot())
+	}
+	s.UpsertPeer(PeerInfo{Address: "room-member-1", IsDirect: false})
+	s.MarkPeerDirect("room-member-1", true)
+	if peers := s.PeersSnapshot(); len(peers) != 1 || !peers[0].IsDirect {
+		t.Fatalf("expected room-member-1 IsDirect=true, got %+v", peers)
+	}
+
+	// 3. LastIncomingMessage ignores self/system and survives tab switches.
+	if s.LastIncomingMessage() != nil {
+		t.Fatalf("expected nil LastIncomingMessage initially, got %+v", s.LastIncomingMessage())
+	}
+	s.AppendSystemMessage("main", "system notice")
+	s.AppendMessage(MessageItem{ID: "self-1", ScopeID: "main", Kind: MessageText, Author: "me", IsSelf: true, Text: "hi"})
+	if s.LastIncomingMessage() != nil {
+		t.Fatalf("expected nil LastIncomingMessage after self/system messages, got %+v", s.LastIncomingMessage())
+	}
+	s.EnsureDMSession("peer-b", "dm-b", "key-b")
+	s.AppendMessage(MessageItem{ID: "dm-in-1", ScopeID: "peer-b", Kind: MessageText, Author: "peer-b", ShortAuthor: "peer-b", Text: "hello dm"})
+	last := s.LastIncomingMessage()
+	if last == nil || last.ID != "dm-in-1" {
+		t.Fatalf("expected LastIncomingMessage dm-in-1, got %+v", last)
+	}
+	s.SelectSession("peer-b")
+	if after := s.LastIncomingMessage(); after == nil || after.ID != "dm-in-1" {
+		t.Fatalf("expected LastIncomingMessage to remain dm-in-1 across SelectSession, got %+v", after)
 	}
 }

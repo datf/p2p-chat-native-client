@@ -30,6 +30,7 @@ static int vpx_enc_init(vpx_codec_ctx_t *ctx, int w, int h, int bitrate_kbps) {
 	if (vpx_codec_enc_init(ctx, vpx_codec_vp8_cx(), &cfg, 0) != VPX_CODEC_OK) {
 		return -2;
 	}
+	vpx_codec_control(ctx, VP8E_SET_CPUUSED, 6);
 	return 0;
 }
 
@@ -140,6 +141,7 @@ import (
 	"image/jpeg"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -251,6 +253,12 @@ type VP8Codec struct {
 	encW    int
 	encH    int
 	pts     int64
+	forceKF atomic.Bool
+}
+
+// RequestKeyFrame requests that the next EncodeImage call emit a VP8 keyframe.
+func (c *VP8Codec) RequestKeyFrame() {
+	c.forceKF.Store(true)
 }
 
 // NewVP8Codec initializes a libvpx VP8 decoder (encoder initializes lazily on first frame dimensions).
@@ -315,7 +323,7 @@ func (c *VP8Codec) EncodeImage(img image.Image) ([]byte, error) {
 
 	yPlane, uPlane, vPlane := imageToI420(img, w, h)
 	forceKF := C.int(0)
-	if c.pts%vp8KeyframeStep == 0 {
+	if c.pts%vp8KeyframeStep == 0 || c.forceKF.Swap(false) {
 		forceKF = 1
 	}
 	var outBuf *C.uchar

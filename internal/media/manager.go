@@ -59,22 +59,39 @@ var ErrScreenShareCancelled = errors.New("screen capture request was cancelled")
 // NewManager constructs a Manager. When synthetic is true, PureGoCodec and synthetic generators
 // are used (safe for headless/CI). When false, native Opus/VP8 codecs and OS hardware are used.
 func NewManager(synthetic bool) *Manager {
+	return NewManagerWithCodecs(synthetic, !synthetic)
+}
+
+// NewManagerWithCodecs constructs a Manager allowing independent selection of synthetic
+// capture generators vs. native libopus/libvpx codecs (useful for containerized E2E tests).
+func NewManagerWithCodecs(syntheticCapture, nativeCodecs bool) *Manager {
 	var ac AudioCodec
 	var vc VideoCodec
-	if synthetic {
+	if nativeCodecs {
+		ac, vc = newNativeCodecs()
+	} else {
 		c := PureGoCodec{}
 		ac, vc = c, c
-	} else {
-		ac, vc = newNativeCodecs()
 	}
 	return &Manager{
 		AudioCodec:   ac,
 		VideoCodec:   vc,
-		Synthetic:    synthetic,
+		Synthetic:    syntheticCapture,
 		AudioInputID: "default",
 		AudioOutID:   "default",
 		VideoInputID: "default",
 		mutedPeers:   make(map[string]bool),
+	}
+}
+
+// RequestKeyFrame instructs the active video encoder (if supported) to emit an
+// intra-coded keyframe on the next encoded frame.
+func (m *Manager) RequestKeyFrame() {
+	m.mu.RLock()
+	vc := m.VideoCodec
+	m.mu.RUnlock()
+	if kf, ok := vc.(interface{ RequestKeyFrame() }); ok {
+		kf.RequestKeyFrame()
 	}
 }
 
@@ -356,6 +373,7 @@ func (m *Manager) StartCamera(onFrame func(img image.Image, encoded []byte)) err
 	syn := m.Synthetic
 	devID := m.VideoInputID
 	m.mu.Unlock()
+	m.RequestKeyFrame()
 
 	if !syn {
 		err := hwStartCamera(devID, stopCh, func(img image.Image) {
@@ -400,6 +418,7 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 	codec := m.VideoCodec
 	syn := m.Synthetic
 	m.mu.Unlock()
+	m.RequestKeyFrame()
 
 	if !syn {
 		err := hwStartScreen(stopCh, func(img image.Image) {

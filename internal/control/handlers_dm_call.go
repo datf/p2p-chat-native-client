@@ -320,3 +320,25 @@ func (s *Server) handleCallStats(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, resp)
 }
+
+func (s *Server) handleCallParticipants(w http.ResponseWriter, r *http.Request) {
+	type participantDTO struct {
+		PeerAddr string `json:"peer_addr"`
+		HasAudio bool   `json:"has_audio"`
+		HasVideo bool   `json:"has_video"`
+		IsScreen bool   `json:"is_screen"`
+		HasFrame bool   `json:"has_frame"`
+	}
+	snap := s.state.CallParticipantsSnapshot()
+	out := make([]participantDTO, 0, len(snap))
+	for _, p := range snap {
+		out = append(out, participantDTO{
+			PeerAddr: p.PeerAddr,
+			HasAudio: p.HasAudio,
+			HasVideo: p.HasVideo,
+			IsScreen: p.IsScreen,
+			HasFrame: p.Frame != nil,
+		})
+	}
+	writeJSON(w, out)
+}

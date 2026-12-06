@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"image"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,15 +140,16 @@ func TestSTUNValidationSeedParsingComposerAndMobileLayout(t *testing.T) {
 		t.Fatal("expected error for invalid seed file")
 	}
 
-	// 3. Multi-line composer expands and submits on Ctrl+Enter.
+	// 3. Multi-line composer expands, sends on Enter, inserts newline on Shift+Enter,
+	//    and ignores Ctrl+Enter / Cmd+Enter.
 	app := test.NewApp()
 	defer app.Quit()
 	win := test.NewWindow(nil)
 	defer win.Close()
 	win.Resize(fyne.NewSize(420, 780))
 
-	sent := false
-	entry := NewChatMultiLineEntry(func() { sent = true })
+	sentCount := 0
+	entry := NewChatMultiLineEntry(func() { sentCount++ })
 	h1 := entry.MinSize().Height
 	entry.SetText("line1\nline2\nline3")
 	h3 := entry.MinSize().Height
@@ -154,8 +157,28 @@ func TestSTUNValidationSeedParsingComposerAndMobileLayout(t *testing.T) {
 		t.Fatalf("expected multi-line composer height to grow: h1=%v h3=%v", h1, h3)
 	}
 	entry.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyReturn, Modifier: fyne.KeyModifierControl})
-	if !sent {
-		t.Fatal("expected Ctrl+Enter to invoke OnSend")
+	entry.TypedShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyReturn, Modifier: fyne.KeyModifierSuper})
+	if sentCount != 0 {
+		t.Fatalf("expected Ctrl+Enter and Cmd+Enter not to send, got sentCount=%d", sentCount)
+	}
+
+	// Shift+Enter inserts a newline without invoking OnSend.
+	entry.SetText("hello")
+	entry.CursorColumn = len("hello")
+	entry.KeyDown(&fyne.KeyEvent{Name: desktop.KeyShiftLeft})
+	entry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	entry.KeyUp(&fyne.KeyEvent{Name: desktop.KeyShiftLeft})
+	if sentCount != 0 {
+		t.Fatalf("expected Shift+Enter not to send, got sentCount=%d", sentCount)
+	}
+	if !strings.Contains(entry.Text, "\n") {
+		t.Fatalf("expected Shift+Enter to insert newline, got %q", entry.Text)
+	}
+
+	// Plain Enter invokes OnSend.
+	entry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	if sentCount != 1 {
+		t.Fatalf("expected plain Enter to invoke OnSend once, got %d", sentCount)
 	}
 
 	// 4. Mobile responsive shell: full-screen call view + Chat toggle + group unread badge.
@@ -184,5 +207,96 @@ func TestSTUNValidationSeedParsingComposerAndMobileLayout(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if shell.ChatFeed.CallBtn.Text != "Return to Call" {
 		t.Fatalf("expected mobile CallBtn to say 'Return to Call', got %q", shell.ChatFeed.CallBtn.Text)
+	}
+}
+
+func TestCallTileHidesImageAndShowsAvatarOnCameraOff(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	frame := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	tile := NewCallTile(store.CallParticipant{
+		PeerAddr: "peer-video-1",
+		HasAudio: true,
+		HasVideo: true,
+		Frame:    frame,
+	})
+	renderer := tile.CreateRenderer().(*callTileRenderer)
+	if !renderer.img.Visible() || renderer.avatar.Visible() {
+		t.Fatal("expected video image visible and avatar hidden when HasVideo=true && Frame!=nil")
+	}
+
+	// Even if a stale Frame reference were passed with HasVideo=false, renderer must hide img and show avatar.
+	tile.SetParticipant(store.CallParticipant{
+		PeerAddr: "peer-video-1",
+		HasAudio: true,
+		HasVideo: false,
+		IsScreen: false,
+		Frame:    frame,
+	})
+	renderer.Refresh()
+	if renderer.img.Visible() || renderer.img.Image != nil || !renderer.avatar.Visible() {
+		t.Fatal("expected video image hidden/cleared and avatar visible when camera is off")
+	}
+}
+
+func TestNotificationsGatedOnWindowFocusAndCrossScope(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	win := test.NewWindow(nil)
+	defer win.Close()
+
+	st := store.NewAppState()
+	dbg := debuglog.New()
+	med := media.NewManager(true)
+	mgr := session.NewManager(st, dbg, med)
+	mgr.SetSignalingURL("")
+	defer mgr.Close()
+
+	shell := NewAppShell(app, win, st, mgr, med)
+	var mu sync.Mutex
+	var notifs []string
+	shell.notifyFn = func(title, body string) {
+		mu.Lock()
+		notifs = append(notifs, title+": "+body)
+		mu.Unlock()
+	}
+	getNotifs := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), notifs...)
+	}
+
+	test.Tap(shell.Welcome.CreateBtn)
+	st.EnsureDMSession("peer-alice-1234", "dm-1", "k")
+
+	// 1. Focused window -> incoming messages must NOT fire OS notifications.
+	shell.SetWindowFocused(true)
+	st.AppendMessage(store.MessageItem{ID: "m-focused", ScopeID: "main", Kind: store.MessageText, Author: "peer-alice-1234", ShortAuthor: "peer-ali", Text: "focused msg"})
+	time.Sleep(40 * time.Millisecond)
+	if got := getNotifs(); len(got) != 0 {
+		t.Fatalf("expected 0 notifications when window focused, got %v", got)
+	}
+
+	// 2. Unfocused window -> incoming message in active scope fires 1 notification.
+	shell.SetWindowFocused(false)
+	st.AppendMessage(store.MessageItem{ID: "m-bg-main", ScopeID: "main", Kind: store.MessageText, Author: "peer-alice-1234", ShortAuthor: "peer-ali", Text: "bg main"})
+	time.Sleep(40 * time.Millisecond)
+	if got := getNotifs(); len(got) != 1 {
+		t.Fatalf("expected 1 notification for bg main msg, got %v", got)
+	}
+
+	// 3. Unfocused window -> incoming message in INACTIVE DM tab also fires 1 notification.
+	st.AppendMessage(store.MessageItem{ID: "m-bg-dm", ScopeID: "peer-alice-1234", Kind: store.MessageText, Author: "peer-alice-1234", ShortAuthor: "peer-ali", Text: "bg dm"})
+	time.Sleep(40 * time.Millisecond)
+	if got := getNotifs(); len(got) != 2 {
+		t.Fatalf("expected 2 notifications after inactive DM msg, got %v", got)
+	}
+
+	// 4. Switching tabs while unfocused must NOT re-notify the already-notified message.
+	st.SelectSession("peer-alice-1234")
+	time.Sleep(40 * time.Millisecond)
+	if got := getNotifs(); len(got) != 2 {
+		t.Fatalf("expected SelectSession not to re-notify, got %v", got)
 	}
 }

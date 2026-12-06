@@ -9,12 +9,13 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// ChatMultiLineEntry is a multi-line message composer that auto-expands from 1 to 4 visual lines
-// and submits on Ctrl+Enter (Linux/Windows) or Cmd+Enter (macOS).
+// ChatMultiLineEntry is a multi-line message composer that auto-expands from 1 to 4 visual lines,
+// sends on Enter, and inserts a newline on Shift+Enter.
 type ChatMultiLineEntry struct {
 	widget.Entry
-	OnSend   func()
-	maxLines int
+	OnSend    func()
+	maxLines  int
+	shiftHeld bool
 }
 
 // NewChatMultiLineEntry creates a multi-line auto-expanding chat entry.
@@ -29,14 +30,60 @@ func NewChatMultiLineEntry(onSend func()) *ChatMultiLineEntry {
 	return e
 }
 
-// TypedShortcut triggers OnSend on Ctrl+Enter or Cmd+Enter (Super+Enter).
+// KeyDown tracks Shift modifier press state for Shift+Enter newline insertion.
+func (e *ChatMultiLineEntry) KeyDown(ev *fyne.KeyEvent) {
+	if ev != nil && (ev.Name == desktop.KeyShiftLeft || ev.Name == desktop.KeyShiftRight) {
+		e.shiftHeld = true
+	}
+	e.Entry.KeyDown(ev)
+}
+
+// KeyUp tracks Shift modifier release state.
+func (e *ChatMultiLineEntry) KeyUp(ev *fyne.KeyEvent) {
+	if ev != nil && (ev.Name == desktop.KeyShiftLeft || ev.Name == desktop.KeyShiftRight) {
+		e.shiftHeld = false
+	}
+	e.Entry.KeyUp(ev)
+}
+
+// FocusLost resets tracked modifier state when the composer loses focus.
+func (e *ChatMultiLineEntry) FocusLost() {
+	e.shiftHeld = false
+	e.Entry.FocusLost()
+}
+
+func (e *ChatMultiLineEntry) isShiftActive() bool {
+	if e.shiftHeld {
+		return true
+	}
+	if app := fyne.CurrentApp(); app != nil {
+		if drv, ok := app.Driver().(desktop.Driver); ok {
+			return drv.CurrentKeyModifiers()&fyne.KeyModifierShift != 0
+		}
+	}
+	return false
+}
+
+// TypedKey submits on plain Enter/Return and inserts a newline on Shift+Enter.
+func (e *ChatMultiLineEntry) TypedKey(ev *fyne.KeyEvent) {
+	if ev != nil && (ev.Name == fyne.KeyReturn || ev.Name == fyne.KeyEnter) {
+		if e.isShiftActive() {
+			e.Entry.TypedKey(ev)
+			return
+		}
+		if e.OnSend != nil {
+			e.OnSend()
+		}
+		return
+	}
+	e.Entry.TypedKey(ev)
+}
+
+// TypedShortcut ignores Ctrl+Enter / Cmd+Enter so only plain Enter submits.
 func (e *ChatMultiLineEntry) TypedShortcut(shortcut fyne.Shortcut) {
 	if cs, ok := shortcut.(*desktop.CustomShortcut); ok {
 		if (cs.KeyName == fyne.KeyReturn || cs.KeyName == fyne.KeyEnter) &&
 			(cs.Modifier == fyne.KeyModifierControl || cs.Modifier == fyne.KeyModifierSuper) {
-			if e.OnSend != nil {
-				e.OnSend()
-			}
 			return
 		}
 	}

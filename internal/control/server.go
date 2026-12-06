@@ -111,6 +111,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/call/send-media", s.makeCallSendMediaHandler(false))
 	mux.HandleFunc("/call/frames", s.makeCallFramesHandler(false))
 	mux.HandleFunc("/call/stats", s.handleCallStats)
+	mux.HandleFunc("/call/participants", s.handleCallParticipants)
 	mux.HandleFunc("/dm/call/join", s.makeCallJoinHandler(true))
 	mux.HandleFunc("/dm/call/leave", s.makeCallLeaveHandler(true))
 	mux.HandleFunc("/dm/call/send-media", s.makeCallSendMediaHandler(true))
@@ -169,6 +170,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	roomPeers := make([]string, 0)
+	for _, p := range s.state.PeersSnapshot() {
+		roomPeers = append(roomPeers, p.Address)
+	}
 	msgCount, attCount := s.countMainItems()
 	status := map[string]any{
 		"name":                s.name,
@@ -183,6 +188,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"is_evicted":          isEvicted,
 		"is_creator":          isCreator,
 		"peers":               nonNilStrings(nodePeers),
+		"room_peers":          roomPeers,
 		"direct_peers":        nonNilStrings(s.mgr.DirectPeers()),
 		"peer_count":          peerCount,
 		"messages_count":      msgCount,

@@ -287,6 +287,11 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 		return node.SendCallSignal(scopeID, target, kind, payload)
 	})
 	mediaTr.OnMediaFrame(m.handleInboundMediaFrame)
+	if kf, ok := any(mediaTr).(interface{ OnKeyFrameRequest(func(string)) }); ok {
+		kf.OnKeyFrameRequest(func(_ string) {
+			m.med.RequestKeyFrame()
+		})
+	}
 	mediaTr.OnPeerState(func(scopeID, peerAddr string, st webrtc.PeerConnectionState) {
 		m.dbg.Log(debuglog.ProtoCall, debuglog.DirInternal, peerAddr, "self", "pc", fmt.Sprintf("call PC %s state=%s", scopeID, st.String()), "")
 	})
@@ -428,6 +433,19 @@ func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {
 	if id := m.Identity(); id != nil {
 		selfAddr = id.Address()
 	}
+	if env.AuthorPubKey != "" && env.AuthorPubKey != selfAddr {
+		m.mu.RLock()
+		node := m.node
+		m.mu.RUnlock()
+		if node != nil && !node.IsGatewayPeer(env.AuthorPubKey) {
+			m.state.UpsertPeer(store.PeerInfo{
+				Address:   env.AuthorPubKey,
+				ShortAddr: store.ShortAddr(env.AuthorPubKey),
+				IsDirect:  m.hasDirectOverlayPeer(env.AuthorPubKey),
+				InvitedBy: node.InvitedBy(env.AuthorPubKey),
+			})
+		}
+	}
 	m.state.AppendMessage(store.MessageItem{
 		ID:          env.ID(),
 		ScopeID:     "main",
@@ -440,6 +458,24 @@ func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {
 	})
 }
 
+func (m *Manager) hasDirectOverlayPeer(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	m.mu.RLock()
+	node := m.node
+	m.mu.RUnlock()
+	if node == nil {
+		return false
+	}
+	for _, p := range node.Peers() {
+		if p == addr {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) handlePeerJoined(addr string) {
 	m.mu.RLock()
 	node := m.node
@@ -447,12 +483,10 @@ func (m *Manager) handlePeerJoined(addr string) {
 	if node == nil || node.IsGatewayPeer(addr) {
 		return
 	}
-	m.state.UpsertPeer(store.PeerInfo{
-		Address:   addr,
-		ShortAddr: store.ShortAddr(addr),
-		IsDirect:  true,
-		InvitedBy: node.InvitedBy(addr),
-	})
+	// Overlay peer discovery includes nodes from other rooms (HyParView / gateway mesh).
+	// Never insert an arbitrary overlay peer into the room roster here; only update
+	// directness if the peer is already a known member of the current room.
+	m.state.MarkPeerDirect(addr, true)
 }
 
 func (m *Manager) handlePeerLeft(addr string) {
@@ -470,7 +504,7 @@ func (m *Manager) handleChannelDiscovered(channelID, peer string) {
 	m.state.UpsertPeer(store.PeerInfo{
 		Address:   peer,
 		ShortAddr: store.ShortAddr(peer),
-		IsDirect:  true,
+		IsDirect:  m.hasDirectOverlayPeer(peer),
 		InvitedBy: node.InvitedBy(peer),
 	})
 }
@@ -479,16 +513,26 @@ func (m *Manager) handleEpochCommit(commit *cot.EpochCommit) {
 	if commit == nil {
 		return
 	}
+	m.mu.RLock()
+	roomID := m.roomID
+	m.mu.RUnlock()
+	if commit.RoomID != "" && roomID != "" && commit.RoomID != roomID {
+		return
+	}
 	_ = m.state.ActiveEpoch.Set(int(commit.EpochID))
-	if commit.AddedPeer != "" {
+	selfAddr := ""
+	if id := m.Identity(); id != nil {
+		selfAddr = id.Address()
+	}
+	if commit.AddedPeer != "" && commit.AddedPeer != selfAddr {
 		m.state.UpsertPeer(store.PeerInfo{
 			Address:   commit.AddedPeer,
 			ShortAddr: store.ShortAddr(commit.AddedPeer),
-			IsDirect:  true,
+			IsDirect:  m.hasDirectOverlayPeer(commit.AddedPeer),
 			InvitedBy: m.InvitedBy(commit.AddedPeer),
 		})
 		m.state.AppendSystemMessage("main", fmt.Sprintf("Admitted %s (Epoch %d).", store.ShortAddr(commit.AddedPeer), commit.EpochID))
-	} else if commit.EvictedPeer == "" {
+	} else if commit.AddedPeer == "" && commit.EvictedPeer == "" {
 		m.state.AppendSystemMessage("main", fmt.Sprintf("Room encryption key rotated to Epoch %d.", commit.EpochID))
 	}
 }

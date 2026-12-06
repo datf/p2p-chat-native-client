@@ -26,6 +26,15 @@ func getEnv(key, def string) string {
 	return def
 }
 
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func main() {
 	name := flag.String("name", getEnv("CLIENT_NAME", "fyne-headless"), "Client name reported by control API")
 	port := flag.String("port", getEnv("PORT", "8080"), "HTTP control API listen port")
@@ -34,6 +43,7 @@ func main() {
 	inviteLink := flag.String("invite", os.Getenv("INVITE_LINK"), "Optional invite URL/hash to auto-join on startup")
 	roomID := flag.String("room", os.Getenv("ROOM_ID"), "Optional room ID to auto-join on startup")
 	roomKey := flag.String("key", os.Getenv("ROOM_KEY"), "Optional room key to auto-join on startup")
+	realCodecs := flag.Bool("real-codecs", envBool("REAL_CODECS"), "Use real libopus/libvpx codecs with synthetic capture")
 	flag.Parse()
 
 	a := test.NewApp()
@@ -44,7 +54,7 @@ func main() {
 
 	state := store.NewAppState()
 	dbg := debuglog.New()
-	med := media.NewManager(true)
+	med := media.NewManagerWithCodecs(true, *realCodecs)
 	mgr := session.NewManager(state, dbg, med)
 	mgr.SetSignalingURL(*signalingURL)
 	if strings.TrimSpace(*stunURLs) != "" {

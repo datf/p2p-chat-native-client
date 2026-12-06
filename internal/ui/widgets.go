@@ -193,12 +193,13 @@ func (r *callTileRenderer) Refresh() {
 	r.name.Text = label
 	r.status.Text = formatCallMediaFlags(p)
 
-	if p.Frame != nil {
+	if (p.HasVideo || p.IsScreen) && p.Frame != nil {
 		r.img.Image = p.Frame
 		r.img.Show()
 		r.avatar.Hide()
 		r.img.Refresh()
 	} else {
+		r.img.Image = nil
 		r.img.Hide()
 		r.avatar.SetPeer(p.PeerAddr, p.IsSpeaking)
 		r.avatar.Show()

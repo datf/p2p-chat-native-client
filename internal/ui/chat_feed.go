@@ -159,7 +159,7 @@ func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb Cha
 		}
 	}
 	v.Input = NewChatMultiLineEntry(send)
-	v.Input.SetPlaceHolder("Write an encrypted message... (Ctrl+Enter to send)")
+	v.Input.SetPlaceHolder("Write an encrypted message... (Enter to send, Shift+Enter for new line)")
 	v.Input.OnChanged = func(_ string) {
 		v.Input.Refresh()
 	}
