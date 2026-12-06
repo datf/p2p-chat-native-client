@@ -14,8 +14,6 @@ github.com/clipperhouse/uax29/v2 v2.2.0 h1:ChwIKnQN3kcZteTXMgb1wztSgaU+ZemkgWdoh
 github.com/clipperhouse/uax29/v2 v2.2.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/datf/cotilla-protocol v0.0.7 h1:+yAwMCT09iaR/1+pcifjqKakZbQ6g+e9ck6zUnOmYis=
-github.com/datf/cotilla-protocol v0.0.7/go.mod h1:p2C4VJeC7/m9tNVlgTFXUj3z9iIj+fUZV0TvDf6qtTs=
 github.com/datf/cotilla-protocol v0.0.8 h1:w/yN7ciLo6rF7rUmretWN9aSpZbKUJq5RjinLSGjY+k=
 github.com/datf/cotilla-protocol v0.0.8/go.mod h1:p2C4VJeC7/m9tNVlgTFXUj3z9iIj+fUZV0TvDf6qtTs=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
