@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -83,6 +84,7 @@ type AppShell struct {
 	lastNotifiedMsgID    string
 	suppressModalDialogs bool
 	windowFocused        atomic.Bool
+	screenToggling       atomic.Bool
 	notifyFn             func(title, body string)
 }
 
@@ -486,7 +488,19 @@ func (s *AppShell) buildViews() {
 			}
 			_ = s.Manager.ToggleCam()
 		},
-		OnToggleScreen: func() { _ = s.Manager.ToggleScreen() },
+		OnToggleScreen: func() {
+			if !s.screenToggling.CompareAndSwap(false, true) {
+				return
+			}
+			go func() {
+				defer s.screenToggling.Store(false)
+				if err := s.Manager.ToggleScreen(); err != nil && !errors.Is(err, media.ErrScreenShareCancelled) {
+					fyne.Do(func() {
+						dialog.ShowError(err, s.Win)
+					})
+				}
+			}()
+		},
 		OnToggleSpeaker: func() {
 			s.Media.SetOutputMuted(!s.Media.IsOutputMuted())
 			s.refreshCallControls()

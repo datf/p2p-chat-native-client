@@ -44,8 +44,9 @@ type Manager struct {
 	camActive  bool
 	scrActive  bool
 
-	micCallback func(opusFrame []byte, isSpeaking bool)
-	camCallback func(img image.Image, encoded []byte)
+	micCallback     func(opusFrame []byte, isSpeaking bool)
+	camCallback     func(img image.Image, encoded []byte)
+	ScreenStartHook func(stopCh <-chan struct{}, onFrame func(image.Image, []byte)) error
 
 	callPlayer audioPlayer
 
@@ -596,8 +597,17 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 	m.scrActive = true
 	codec := m.VideoCodec
 	syn := m.Synthetic
+	hook := m.ScreenStartHook
 	m.mu.Unlock()
 	m.RequestKeyFrame()
+
+	if hook != nil {
+		if err := hook(stopCh, onFrame); err != nil {
+			m.StopScreenShare()
+			return err
+		}
+		return nil
+	}
 
 	if !syn {
 		bgraEnc, hasBGRA := codec.(interface {

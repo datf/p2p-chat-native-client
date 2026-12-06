@@ -147,12 +147,34 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	m.mu.RLock()
 	scopeID := m.activeCallID
 	node := m.node
+	mediaTr := m.mediaTr
 	id := m.id
 	m.mu.RUnlock()
 	if scopeID == "" || node == nil || id == nil {
 		return errors.New("not in an active call")
 	}
+
+	// Start screen capture BEFORE flipping ScreenEnabled or broadcasting call options
+	// so cancelling the OS screen picker leaves UI/protocol state cleanly unchanged.
+	prevScreen, _ := m.state.ScreenEnabled.Get()
+	if opts.Screen && !prevScreen {
+		if err := m.startLocalScreenCapture(scopeID, mediaTr, id.Address()); err != nil {
+			return err
+		}
+		// Guard against the user leaving the call while the OS picker was open.
+		m.mu.RLock()
+		stillActive := m.activeCallID == scopeID && m.node == node
+		m.mu.RUnlock()
+		if !stillActive {
+			m.med.StopScreenShare()
+			return errors.New("call ended while selecting screen")
+		}
+	}
+
 	if err := node.UpdateCallOptions(scopeID, opts); err != nil {
+		if opts.Screen && !prevScreen {
+			m.med.StopScreenShare()
+		}
 		return err
 	}
 	_ = m.state.MicEnabled.Set(opts.Audio)
@@ -168,6 +190,20 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	})
 	m.syncLocalCapture(scopeID, opts)
 	return nil
+}
+
+func (m *Manager) startLocalScreenCapture(scopeID string, mediaTr *cotillartc.CallMediaTransport, selfAddr string) error {
+	if mediaTr == nil {
+		return nil
+	}
+	var lastFrameAt time.Time
+	return m.med.StartScreenShare(func(img image.Image, encoded []byte) {
+		dur := nextVideoFrameDuration(&lastFrameAt)
+		_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
+		if selfAddr != "" && img != nil {
+			m.state.UpdateCallParticipantFrame(selfAddr, img)
+		}
+	})
 }
 
 func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
@@ -205,14 +241,7 @@ func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 		m.med.StopCamera()
 	}
 	if opts.Screen {
-		var lastFrameAt time.Time
-		_ = m.med.StartScreenShare(func(img image.Image, encoded []byte) {
-			dur := nextVideoFrameDuration(&lastFrameAt)
-			_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
-			if selfAddr != "" && img != nil {
-				m.state.UpdateCallParticipantFrame(selfAddr, img)
-			}
-		})
+		_ = m.startLocalScreenCapture(scopeID, mediaTr, selfAddr)
 	} else {
 		m.med.StopScreenShare()
 	}

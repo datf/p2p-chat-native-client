@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -440,5 +442,51 @@ func TestHandlePeerJoinedDoesNotLeakOverlayPeersIntoRoomRoster(t *testing.T) {
 		if p.Address == stranger {
 			t.Fatalf("stranger leaked into room roster: %+v", peers)
 		}
+	}
+}
+
+func TestToggleScreenCancelPreservesState(t *testing.T) {
+	st, mgr := newTestPeer(t, 0x51, "")
+	if err := mgr.CreateRoom(); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if err := mgr.JoinCall("main", false, cot.CallOptions{Audio: false}); err != nil {
+		t.Fatalf("JoinCall: %v", err)
+	}
+
+	// 1. User cancels the OS screen picker -> ScreenEnabled and IsScreen must remain false.
+	mgr.med.ScreenStartHook = func(_ <-chan struct{}, _ func(image.Image, []byte)) error {
+		return media.ErrScreenShareCancelled
+	}
+	if err := mgr.ToggleScreen(); !errors.Is(err, media.ErrScreenShareCancelled) {
+		t.Fatalf("expected ErrScreenShareCancelled, got %v", err)
+	}
+	if enabled, _ := st.ScreenEnabled.Get(); enabled {
+		t.Fatal("expected ScreenEnabled to remain false after picker cancellation")
+	}
+	for _, p := range st.CallParticipantsSnapshot() {
+		if p.IsLocal && p.IsScreen {
+			t.Fatal("expected local participant IsScreen to remain false after cancellation")
+		}
+	}
+
+	// 2. Next click succeeds immediately without requiring an extra toggle-off click.
+	mgr.med.ScreenStartHook = func(_ <-chan struct{}, _ func(image.Image, []byte)) error {
+		return nil
+	}
+	if err := mgr.ToggleScreen(); err != nil {
+		t.Fatalf("expected second ToggleScreen to succeed, got %v", err)
+	}
+	if enabled, _ := st.ScreenEnabled.Get(); !enabled {
+		t.Fatal("expected ScreenEnabled to be true after user selects a screen")
+	}
+	foundLocalScreen := false
+	for _, p := range st.CallParticipantsSnapshot() {
+		if p.IsLocal && p.IsScreen {
+			foundLocalScreen = true
+		}
+	}
+	if !foundLocalScreen {
+		t.Fatal("expected local participant IsScreen to be true after screen share starts")
 	}
 }
