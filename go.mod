@@ -6,7 +6,7 @@ require (
 	fyne.io/fyne/v2 v2.8.3
 	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4
 	github.com/coder/websocket v1.8.15
-	github.com/datf/cotilla-protocol v0.0.7
+	github.com/datf/cotilla-protocol v0.0.8
 	github.com/gen2brain/malgo v0.11.28
 	github.com/pion/mediadevices v0.10.1
 	github.com/pion/webrtc/v4 v4.2.29
