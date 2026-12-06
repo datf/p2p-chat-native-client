@@ -603,7 +603,7 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 		bgraEnc, hasBGRA := codec.(interface {
 			EncodeBGRA(bgra []byte, srcW, srcH, maxW, maxH, fps int) ([]byte, error)
 		})
-		var previewBufs [2]*image.RGBA
+		var previewBufs [3]*image.RGBA
 		previewIdx := 0
 
 		err := hwStartScreen(stopCh, m.VideoCaptureConfig, m.hasPendingScreenKeyFrame, func(bgra []byte, srcW, srcH int) {
@@ -620,15 +620,16 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 			if encErr != nil || len(enc) == 0 || onFrame == nil {
 				return
 			}
-			// Generate a compact local preview (<= 640x360) in a ping-pong buffer to minimize GL upload cost.
-			pw, ph := FitDimensions(srcW, srcH, 640, 360)
+			// Match the actual encoded screen resolution (full Native when ScreenMaxWidth == 0)
+			// so local preview is 100% sharp and accurately reflects what remote peers receive.
+			pw, ph := FitDimensions(srcW, srcH, cfg.ScreenMaxWidth, cfg.ScreenMaxHeight)
 			pbuf := previewBufs[previewIdx]
 			if pbuf == nil || pbuf.Bounds().Dx() != pw || pbuf.Bounds().Dy() != ph {
 				pbuf = image.NewRGBA(image.Rect(0, 0, pw, ph))
 				previewBufs[previewIdx] = pbuf
 			}
 			ScaleBGRAToRGBA(bgra, srcW, srcH, pbuf)
-			previewIdx ^= 1
+			previewIdx = (previewIdx + 1) % len(previewBufs)
 			onFrame(pbuf, enc)
 		})
 		if err == nil {

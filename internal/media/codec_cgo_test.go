@@ -210,3 +210,215 @@ func BenchmarkDecodeVP8ToRGBA(b *testing.B) {
 		}
 	}
 }
+
+func make1pxGridBGRA(w, h, step int) []byte {
+	bgra := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y*w + x) * 4
+			if y%step == 0 || x%step == 0 {
+				bgra[off+0] = 255
+				bgra[off+1] = 255
+				bgra[off+2] = 255
+			}
+			bgra[off+3] = 255
+		}
+	}
+	return bgra
+}
+
+func assertProjectedGridPreserved(t *testing.T, label string, img *image.RGBA, srcW, srcH, step int) {
+	t.Helper()
+	dstW, dstH := img.Bounds().Dx(), img.Bounds().Dy()
+	// Check every projected horizontal 1px line.
+	for sy := 0; sy < srcH; sy += step {
+		dy := (sy * dstH) / srcH
+		if dy >= dstH {
+			dy = dstH - 1
+		}
+		var maxLum uint8
+		for dx := 0; dx < dstW; dx++ {
+			i := dy*img.Stride + dx*4
+			if img.Pix[i] > maxLum {
+				maxLum = img.Pix[i]
+			}
+		}
+		if maxLum == 0 {
+			t.Fatalf("%s: projected horizontal 1px line sy=%d -> dy=%d vanished (luminance=0)", label, sy, dy)
+		}
+	}
+	// Check every projected vertical 1px line.
+	for sx := 0; sx < srcW; sx += step {
+		dx := (sx * dstW) / srcW
+		if dx >= dstW {
+			dx = dstW - 1
+		}
+		var maxLum uint8
+		for dy := 0; dy < dstH; dy++ {
+			i := dy*img.Stride + dx*4
+			if img.Pix[i] > maxLum {
+				maxLum = img.Pix[i]
+			}
+		}
+		if maxLum == 0 {
+			t.Fatalf("%s: projected vertical 1px line sx=%d -> dx=%d vanished (luminance=0)", label, sx, dx)
+		}
+	}
+}
+
+func computePSNR(a, b *image.RGBA) float64 {
+	w, h := a.Bounds().Dx(), a.Bounds().Dy()
+	var sumSq float64
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			ia := y*a.Stride + x*4
+			ib := y*b.Stride + x*4
+			for c := 0; c < 3; c++ {
+				d := float64(a.Pix[ia+c]) - float64(b.Pix[ib+c])
+				sumSq += d * d
+			}
+		}
+	}
+	mse := sumSq / float64(w*h*3)
+	if mse <= 1e-9 {
+		return 99.0
+	}
+	return 10 * math.Log10((255.0*255.0)/mse)
+}
+
+func TestThinStrokePreservationAndNativeVP8PSNR(t *testing.T) {
+	const srcW, srcH, step = 1920, 1080, 12
+	bgra := make1pxGridBGRA(srcW, srcH, step)
+
+	// 1. ScaleBGRAToRGBA 1080p -> 640x360 (3x) and 1080p -> 1280x720 (1.5x).
+	dst360 := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	ScaleBGRAToRGBA(bgra, srcW, srcH, dst360)
+	assertProjectedGridPreserved(t, "ScaleBGRAToRGBA 1080p->360p", dst360, srcW, srcH, step)
+
+	dst720 := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	ScaleBGRAToRGBA(bgra, srcW, srcH, dst720)
+	assertProjectedGridPreserved(t, "ScaleBGRAToRGBA 1080p->720p", dst720, srcW, srcH, step)
+
+	// 2. ScaleRGBAToRGBA 1080p -> 640x360 (tile display minification).
+	srcRGBA := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+	ScaleBGRAToRGBA(bgra, srcW, srcH, srcRGBA)
+	tile360 := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	ScaleRGBAToRGBA(srcRGBA, tile360)
+	assertProjectedGridPreserved(t, "ScaleRGBAToRGBA 1080p->360p", tile360, srcW, srcH, step)
+
+	// 3. EncodeBGRA -> DecodeVP8ForPeer (720p downscaled and 1080p Native).
+	vc, err := NewVP8Codec()
+	if err != nil {
+		t.Fatalf("NewVP8Codec: %v", err)
+	}
+	defer vc.Close()
+
+	enc720, err := vc.EncodeBGRA(bgra, srcW, srcH, 1280, 720, 15)
+	if err != nil || len(enc720) == 0 {
+		t.Fatalf("EncodeBGRA 720p: err=%v len=%d", err, len(enc720))
+	}
+	dec720, err := vc.DecodeVP8ForPeer("grid-720", enc720)
+	if err != nil {
+		t.Fatalf("DecodeVP8ForPeer 720p: %v", err)
+	}
+	assertProjectedGridPreserved(t, "VP8 1080p->720p", dec720.(*image.RGBA), srcW, srcH, step)
+
+	encNative, err := vc.EncodeBGRA(bgra, srcW, srcH, 0, 0, 15)
+	if err != nil || len(encNative) == 0 {
+		t.Fatalf("EncodeBGRA Native: err=%v len=%d", err, len(encNative))
+	}
+	decNative, err := vc.DecodeVP8ForPeer("grid-native", encNative)
+	if err != nil {
+		t.Fatalf("DecodeVP8ForPeer Native: %v", err)
+	}
+	decNativeRGBA := decNative.(*image.RGBA)
+	assertProjectedGridPreserved(t, "VP8 1080p Native", decNativeRGBA, srcW, srcH, step)
+
+	// 4. Verify Native 1080p VP8 PSNR >= 32 dB on high-contrast text-like pattern.
+	textBGRA := make([]byte, srcW*srcH*4)
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			off := (y*srcW + x) * 4
+			// Simulated dark terminal with crisp 2px glyph bars in 8x16 cells.
+			cellX, cellY := x%8, y%16
+			if ((cellY >= 4 && cellY <= 5) || (cellY >= 10 && cellY <= 11)) && cellX >= 1 && cellX <= 6 {
+				textBGRA[off+0] = 220
+				textBGRA[off+1] = 235
+				textBGRA[off+2] = 220
+			} else {
+				textBGRA[off+0] = 24
+				textBGRA[off+1] = 20
+				textBGRA[off+2] = 18
+			}
+			textBGRA[off+3] = 255
+		}
+	}
+	textRef := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
+	ScaleBGRAToRGBA(textBGRA, srcW, srcH, textRef)
+	vc.RequestKeyFrame()
+	encText, err := vc.EncodeBGRA(textBGRA, srcW, srcH, 0, 0, 15)
+	if err != nil || len(encText) == 0 {
+		t.Fatalf("EncodeBGRA text pattern: err=%v len=%d", err, len(encText))
+	}
+	decText, err := vc.DecodeVP8ForPeer("text-native", encText)
+	if err != nil {
+		t.Fatalf("DecodeVP8ForPeer text pattern: %v", err)
+	}
+	psnr := computePSNR(textRef, decText.(*image.RGBA))
+	if psnr < 32.0 {
+		t.Fatalf("Native 1080p VP8 PSNR = %.2f dB, want >= 32.0 dB", psnr)
+	}
+}
+
+func BenchmarkScaleBGRAToRGBA1080pNative(b *testing.B) {
+	bgra := make1pxGridBGRA(1920, 1080, 12)
+	dst := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ScaleBGRAToRGBA(bgra, 1920, 1080, dst)
+	}
+}
+
+func BenchmarkScaleBGRAToRGBA1080pTo720p(b *testing.B) {
+	bgra := make1pxGridBGRA(1920, 1080, 12)
+	dst := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ScaleBGRAToRGBA(bgra, 1920, 1080, dst)
+	}
+}
+
+func BenchmarkScaleRGBAToRGBA1080pTo640x360(b *testing.B) {
+	bgra := make1pxGridBGRA(1920, 1080, 12)
+	src := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	ScaleBGRAToRGBA(bgra, 1920, 1080, src)
+	dst := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ScaleRGBAToRGBA(src, dst)
+	}
+}
+
+func BenchmarkEncodeBGRA1080pNative(b *testing.B) {
+	vc, err := NewVP8Codec()
+	if err != nil {
+		b.Fatalf("NewVP8Codec: %v", err)
+	}
+	defer vc.Close()
+
+	bgra := make1pxGridBGRA(1920, 1080, 12)
+	if _, err := vc.EncodeBGRA(bgra, 1920, 1080, 0, 0, 15); err != nil {
+		b.Fatalf("warmup EncodeBGRA Native: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		bgra[(i*997)%len(bgra)] ^= 0x55
+		if _, err := vc.EncodeBGRA(bgra, 1920, 1080, 0, 0, 15); err != nil {
+			b.Fatalf("EncodeBGRA Native: %v", err)
+		}
+	}
+}

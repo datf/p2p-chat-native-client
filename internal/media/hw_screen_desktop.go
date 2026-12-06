@@ -3,6 +3,7 @@
 package media
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log"
@@ -54,11 +55,12 @@ func hwStartScreen(
 	go func() {
 		defer closeStream()
 
-		// Single reused capture buffer: zero heap allocations per frame.
+		// Two reused capture buffers swapped by pointer: zero per-frame allocations,
+		// zero copies, and exact SIMD static-frame detection via bytes.Equal.
 		rawBuf := make([]byte, frameSize)
+		prevBuf := make([]byte, frameSize)
 		var lastSent time.Time
-		var prevHash uint64
-		var hasHash bool
+		hasPrev := false
 
 		for {
 			select {
@@ -91,17 +93,16 @@ func hwStartScreen(
 				continue
 			}
 
-			hash := BGRAFingerprint(rawBuf, w, h)
-			if !kfRequested && hasHash && hash == prevHash && now.Sub(lastSent) < screenStaticKeepalive {
+			if !kfRequested && hasPrev && now.Sub(lastSent) < screenStaticKeepalive && bytes.Equal(rawBuf, prevBuf) {
 				continue
 			}
 
-			prevHash = hash
-			hasHash = true
 			lastSent = now
+			hasPrev = true
 			if onBGRA != nil {
 				onBGRA(rawBuf, w, h)
 			}
+			rawBuf, prevBuf = prevBuf, rawBuf
 		}
 	}()
 

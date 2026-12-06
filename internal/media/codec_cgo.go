@@ -28,6 +28,10 @@ static int vpx_enc_init_tuned(
 	cfg.g_timebase.den = (fps > 0) ? fps : 30;
 	cfg.g_threads = (unsigned int)(threads > 0 ? threads : 1);
 	cfg.rc_target_bitrate = (unsigned int)bitrate_kbps;
+	cfg.rc_min_quantizer = is_screen ? 2 : 4;
+	cfg.rc_max_quantizer = is_screen ? 30 : 52;
+	cfg.rc_undershoot_pct = 50;
+	cfg.rc_overshoot_pct = 100;
 	cfg.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
 	cfg.g_lag_in_frames = 0;
 	cfg.rc_end_usage = VPX_CBR;
@@ -37,10 +41,11 @@ static int vpx_enc_init_tuned(
 		return -2;
 	}
 	vpx_codec_control(ctx, VP8E_SET_TOKEN_PARTITIONS, 2);
-	vpx_codec_control(ctx, VP8E_SET_CPUUSED, is_screen ? 10 : 8);
+	vpx_codec_control(ctx, VP8E_SET_CPUUSED, is_screen ? 6 : 8);
 	if (is_screen) {
 		vpx_codec_control(ctx, VP8E_SET_SCREEN_CONTENT_MODE, 1);
-		vpx_codec_control(ctx, VP8E_SET_STATIC_THRESHOLD, 100);
+		vpx_codec_control(ctx, VP8E_SET_STATIC_THRESHOLD, 0);
+		vpx_codec_control(ctx, VP8E_SET_SHARPNESS, 0);
 	}
 	return 0;
 }
@@ -286,8 +291,20 @@ func (e *vp8Encoder) close() {
 	}
 }
 
-func vp8BitrateForSize(w, h int) int {
+func vp8BitrateForSize(w, h int, isScreen bool) int {
 	px := w * h
+	if isScreen {
+		switch {
+		case px <= 1280*720:
+			return 2000
+		case px <= 1920*1080:
+			return 4000
+		case px <= 2560*1440:
+			return 6000
+		default:
+			return 8000
+		}
+	}
 	switch {
 	case px <= 640*360:
 		return 450
@@ -329,7 +346,7 @@ func (e *vp8Encoder) ensureLocked(w, h, fps int, isScreen bool) error {
 	if isScreen {
 		screenFlag = 1
 	}
-	bitrate := vp8BitrateForSize(w, h)
+	bitrate := vp8BitrateForSize(w, h, isScreen)
 	if rc := C.vpx_enc_init_tuned(&e.ctx, C.int(w), C.int(h), C.int(bitrate), C.int(fps), C.int(vp8ThreadCount()), screenFlag); rc != 0 {
 		return fmt.Errorf("vpx_enc_init_tuned(%dx%d) failed: %d", w, h, int(rc))
 	}
@@ -371,7 +388,7 @@ type vp8PeerDecoder struct {
 	mu     sync.Mutex
 	ctx    C.vpx_codec_ctx_t
 	init   bool
-	bufs   [2]*image.RGBA
+	bufs   [3]*image.RGBA
 	bufIdx int
 }
 
@@ -410,7 +427,7 @@ func (d *vp8PeerDecoder) decode(data []byte) (image.Image, error) {
 		d.bufs[d.bufIdx] = buf
 	}
 	C.i420_to_rgba_into(vpxImg, (*C.uint8_t)(unsafe.Pointer(&buf.Pix[0])))
-	d.bufIdx ^= 1
+	d.bufIdx = (d.bufIdx + 1) % len(d.bufs)
 	return buf, nil
 }
 
@@ -597,15 +614,8 @@ func (c *VP8Codec) DecodeVP8ForPeer(peerID string, data []byte) (image.Image, er
 	return pd.decode(data)
 }
 
-// BGRAFingerprint computes a fast strided 64-bit fingerprint over packed BGRA pixels.
-func BGRAFingerprint(bgra []byte, w, h int) uint64 {
-	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
-		return 0
-	}
-	return uint64(C.bgra_fingerprint((*C.uint8_t)(unsafe.Pointer(&bgra[0])), C.int(w), C.int(h), C.int(w*4)))
-}
-
-// ScaleBGRAToRGBA downscales packed BGRA directly into dst (*image.RGBA).
+// ScaleBGRAToRGBA downscales (or copies 1:1) packed BGRA directly into dst (*image.RGBA)
+// using integer area-box averaging to preserve 1px text strokes.
 func ScaleBGRAToRGBA(bgra []byte, srcW, srcH int, dst *image.RGBA) {
 	if dst == nil || srcW <= 0 || srcH <= 0 || len(bgra) < srcW*srcH*4 {
 		return
@@ -619,6 +629,25 @@ func ScaleBGRAToRGBA(bgra []byte, srcW, srcH int, dst *image.RGBA) {
 		C.int(srcW), C.int(srcH), C.int(srcW*4),
 		(*C.uint8_t)(unsafe.Pointer(&dst.Pix[0])),
 		C.int(dw), C.int(dh),
+	)
+}
+
+// ScaleRGBAToRGBA downscales (or copies 1:1) src into dst using C integer area-box filtering.
+func ScaleRGBAToRGBA(src, dst *image.RGBA) {
+	if src == nil || dst == nil {
+		return
+	}
+	sb, db := src.Bounds(), dst.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	dw, dh := db.Dx(), db.Dy()
+	if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+		return
+	}
+	sOff := src.PixOffset(sb.Min.X, sb.Min.Y)
+	dOff := dst.PixOffset(db.Min.X, db.Min.Y)
+	C.rgba_area_scale_to_rgba(
+		(*C.uint8_t)(unsafe.Pointer(&src.Pix[sOff])), C.int(sw), C.int(sh), C.int(src.Stride),
+		(*C.uint8_t)(unsafe.Pointer(&dst.Pix[dOff])), C.int(dw), C.int(dh), C.int(dst.Stride),
 	)
 }
 

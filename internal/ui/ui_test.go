@@ -387,3 +387,68 @@ func TestCallTileFitCropAndFrameCoalescing(t *testing.T) {
 		t.Fatalf("expected late frame after camera off to be dropped, got frameCount=%d", frameCount.Load())
 	}
 }
+
+func TestComputeDrawnVideoPixelsAndSinglePanePinGuard(t *testing.T) {
+	// 1. Wide viewport (1300x360) with 1920x1080 source:
+	// Fit (Contain) fits height 360 -> 640x360; Crop (Cover) fills width 1300 -> 1300x731.
+	fitW, fitH := computeDrawnVideoPixels(1920, 1080, 1300, 360, VideoFitContain)
+	if fitW != 640 || fitH != 360 {
+		t.Fatalf("wide Fit = (%d,%d), want (640,360)", fitW, fitH)
+	}
+	cropW, cropH := computeDrawnVideoPixels(1920, 1080, 1300, 360, VideoFitCover)
+	if cropW != 1300 || cropH != 731 {
+		t.Fatalf("wide Crop = (%d,%d), want (1300,731)", cropW, cropH)
+	}
+	if cropW <= fitW || cropH <= fitH {
+		t.Fatalf("expected Crop (%d,%d) > Fit (%d,%d) so Crop stays sharp", cropW, cropH, fitW, fitH)
+	}
+
+	// 2. Tall viewport (400x800) with 1920x1080 source:
+	// Fit fits width 400 -> 400x225; Crop fills height 800 -> 1422x800.
+	tFitW, tFitH := computeDrawnVideoPixels(1920, 1080, 400, 800, VideoFitContain)
+	if tFitW != 400 || tFitH != 225 {
+		t.Fatalf("tall Fit = (%d,%d), want (400,225)", tFitW, tFitH)
+	}
+	tCropW, tCropH := computeDrawnVideoPixels(1920, 1080, 400, 800, VideoFitCover)
+	if tCropW != 1422 || tCropH != 800 {
+		t.Fatalf("tall Crop = (%d,%d), want (1422,800)", tCropW, tCropH)
+	}
+
+	// 3. Never upscales beyond source dimensions.
+	noUpW, noUpH := computeDrawnVideoPixels(640, 360, 1920, 1080, VideoFitContain)
+	if noUpW != 640 || noUpH != 360 {
+		t.Fatalf("expected no upscale, got (%d,%d)", noUpW, noUpH)
+	}
+
+	// 4. Single-pane pinning guard: TogglePin is a no-op with 1 participant,
+	// and stale pin clears when remote peer leaves leaving 1 participant.
+	app := test.NewApp()
+	defer app.Quit()
+	win := test.NewWindow(nil)
+	defer win.Close()
+	st := store.NewAppState()
+	stage := NewMediaStageView(win, st, false, MediaStageCallbacks{})
+
+	solo := []store.CallParticipant{
+		{PeerAddr: "local-self", ShortAddr: "local", IsLocal: true, IsScreen: true},
+	}
+	stage.RefreshParticipants(solo)
+	stage.TogglePin("local-self")
+	if stage.pinnedPeerAddr != "" || stage.UnpinBtn.Visible() {
+		t.Fatalf("expected TogglePin to be a no-op with 1 participant, got pinned=%q", stage.pinnedPeerAddr)
+	}
+
+	// With 2 participants, pinning works; when peer leaves back to 1, pin clears automatically.
+	two := append(append([]store.CallParticipant(nil), solo...), store.CallParticipant{
+		PeerAddr: "remote-1", ShortAddr: "rem1", HasAudio: true,
+	})
+	stage.RefreshParticipants(two)
+	stage.TogglePin("local-self")
+	if stage.pinnedPeerAddr != "local-self" || !stage.UnpinBtn.Visible() {
+		t.Fatalf("expected pin to succeed with 2 participants, got pinned=%q", stage.pinnedPeerAddr)
+	}
+	stage.RefreshParticipants(solo)
+	if stage.pinnedPeerAddr != "" || stage.UnpinBtn.Visible() {
+		t.Fatalf("expected stale pin to clear when down to 1 participant, got pinned=%q", stage.pinnedPeerAddr)
+	}
+}

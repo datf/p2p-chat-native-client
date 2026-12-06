@@ -185,7 +185,14 @@ func (v *MediaStageView) LayoutMode() CallLayoutMode {
 }
 
 // TogglePin pins peerAddr on the Presenter stage, or unpins if already pinned.
+// No-op in single-pane calls (<= 1 participant).
 func (v *MediaStageView) TogglePin(peerAddr string) {
+	if len(v.lastParticipants) <= 1 {
+		if v.pinnedPeerAddr != "" {
+			v.SetPinnedPeer("")
+		}
+		return
+	}
 	if v.pinnedPeerAddr == peerAddr {
 		v.SetPinnedPeer("")
 		return
@@ -280,6 +287,10 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 			delete(v.tiles, addr)
 			delete(v.tileFitModes, addr)
 		}
+	}
+	if len(participants) <= 1 && v.pinnedPeerAddr != "" {
+		v.pinnedPeerAddr = ""
+		v.syncPinButton()
 	}
 	if v.pinnedPeerAddr != "" && !seen[v.pinnedPeerAddr] {
 		v.pinnedPeerAddr = ""
@@ -403,6 +414,10 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 			}
 		}
 	}
+	var onTogglePin func(string)
+	if len(v.lastParticipants) > 1 {
+		onTogglePin = v.TogglePin
+	}
 	ShowPeerContextPopUp(v.win, pos, PeerContextMenuTarget{
 		PeerAddr:   p.PeerAddr,
 		ShortAddr:  p.ShortAddr,
@@ -435,7 +450,7 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 			}
 			v.RefreshPeerGain(addr, 1.0)
 		},
-		OnTogglePin:   v.TogglePin,
+		OnTogglePin:   onTogglePin,
 		OnSetFitMode:  v.SetTileFitMode,
 		OnStartDM:     v.cb.OnStartDM,
 		OnPeerDetails: v.cb.OnPeerDetails,

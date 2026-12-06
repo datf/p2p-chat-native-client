@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
@@ -127,6 +128,12 @@ type CallTile struct {
 	renderer       *callTileRenderer
 	pendingFrame   atomic.Pointer[image.Image]
 	frameScheduled atomic.Bool
+
+	sourceFrame image.Image
+	displayBufs [2]*image.RGBA
+	displayIdx  int
+	lastDrawW   int
+	lastDrawH   int
 }
 
 var (
@@ -159,6 +166,9 @@ func (t *CallTile) SetFitMode(mode VideoFitMode) {
 			t.renderer.img.FillMode = canvas.ImageFillCover
 		} else {
 			t.renderer.img.FillMode = canvas.ImageFillContain
+		}
+		if t.sourceFrame != nil && (t.participant.HasVideo || t.participant.IsScreen) {
+			t.renderer.img.Image = t.prepareDisplayFrame(t.sourceFrame)
 		}
 		t.renderer.img.Refresh()
 	}
@@ -225,8 +235,9 @@ func (t *CallTile) SetFrameAsync(frame image.Image) {
 		if !t.participant.HasVideo && !t.participant.IsScreen {
 			return
 		}
+		t.sourceFrame = *fp
 		t.participant.Frame = *fp
-		t.renderer.img.Image = *fp
+		t.renderer.img.Image = t.prepareDisplayFrame(*fp)
 		if !t.renderer.img.Visible() {
 			t.renderer.videoBg.Show()
 			t.renderer.img.Show()
@@ -234,6 +245,84 @@ func (t *CallTile) SetFrameAsync(frame image.Image) {
 		}
 		t.renderer.img.Refresh()
 	})
+}
+
+// computeDrawnVideoPixels computes the physical pixel dimensions the image occupies
+// inside a viewport (vpW x vpH) for Fit (Contain) vs Crop (Cover), never upscaling.
+func computeDrawnVideoPixels(srcW, srcH, vpW, vpH int, fitMode VideoFitMode) (int, int) {
+	if srcW <= 0 || srcH <= 0 || vpW <= 0 || vpH <= 0 {
+		return srcW, srcH
+	}
+	srcAspect := float64(srcW) / float64(srcH)
+	vpAspect := float64(vpW) / float64(vpH)
+	var drawW, drawH int
+	if fitMode == VideoFitCover {
+		if vpAspect > srcAspect {
+			drawW = vpW
+			drawH = int(math.Round(float64(vpW) / srcAspect))
+		} else {
+			drawH = vpH
+			drawW = int(math.Round(float64(vpH) * srcAspect))
+		}
+	} else {
+		if vpAspect > srcAspect {
+			drawH = vpH
+			drawW = int(math.Round(float64(vpH) * srcAspect))
+		} else {
+			drawW = vpW
+			drawH = int(math.Round(float64(vpW) / srcAspect))
+		}
+	}
+	if drawW > srcW || drawH > srcH {
+		return srcW, srcH
+	}
+	return max(2, drawW), max(2, drawH)
+}
+
+func (t *CallTile) currentViewportPixels(sz fyne.Size) (int, int) {
+	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-8), fyne.Max(0, sz.Height-34))
+	if vidSz.Width < 16 || vidSz.Height < 16 {
+		return 0, 0
+	}
+	pixScale := float32(1.0)
+	if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
+		if c := app.Driver().CanvasForObject(t); c != nil && c.Scale() > 0 {
+			pixScale = c.Scale()
+		}
+	}
+	return int(math.Round(float64(vidSz.Width * pixScale))), int(math.Round(float64(vidSz.Height * pixScale)))
+}
+
+func (t *CallTile) prepareDisplayFrame(src image.Image) image.Image {
+	rgba, ok := src.(*image.RGBA)
+	if !ok || rgba == nil {
+		return src
+	}
+	sb := rgba.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	if srcW < 16 || srcH < 16 {
+		return src
+	}
+	vpW, vpH := t.currentViewportPixels(t.Size())
+	if vpW < 16 || vpH < 16 {
+		return src
+	}
+	drawW, drawH := computeDrawnVideoPixels(srcW, srcH, vpW, vpH, t.fitMode)
+
+	// Only area-box downscale when minification exceeds 1.25x (where un-mipmapped GL_LINEAR drops lines).
+	if srcW*4 <= drawW*5 && srcH*4 <= drawH*5 {
+		t.lastDrawW, t.lastDrawH = srcW, srcH
+		return src
+	}
+	buf := t.displayBufs[t.displayIdx]
+	if buf == nil || buf.Bounds().Dx() != drawW || buf.Bounds().Dy() != drawH {
+		buf = image.NewRGBA(image.Rect(0, 0, drawW, drawH))
+		t.displayBufs[t.displayIdx] = buf
+	}
+	media.ScaleRGBAToRGBA(rgba, buf)
+	t.displayIdx ^= 1
+	t.lastDrawW, t.lastDrawH = drawW, drawH
+	return buf
 }
 
 func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
@@ -365,6 +454,32 @@ func (r *callTileRenderer) Layout(sz fyne.Size) {
 
 	r.name.Move(fyne.NewPos(10, sz.Height-26))
 	r.status.Move(fyne.NewPos(sz.Width-r.status.MinSize().Width-10, sz.Height-24))
+
+	// Re-sharpen paused/static video when pane size changes significantly.
+	if r.tile.sourceFrame != nil && (r.tile.participant.HasVideo || r.tile.participant.IsScreen) {
+		if rgba, ok := r.tile.sourceFrame.(*image.RGBA); ok && rgba != nil {
+			vpW, vpH := r.tile.currentViewportPixels(sz)
+			if vpW >= 16 && vpH >= 16 {
+				sb := rgba.Bounds()
+				drawW, drawH := computeDrawnVideoPixels(sb.Dx(), sb.Dy(), vpW, vpH, r.tile.fitMode)
+				targetW, targetH := drawW, drawH
+				if sb.Dx()*4 <= drawW*5 && sb.Dy()*4 <= drawH*5 {
+					targetW, targetH = sb.Dx(), sb.Dy()
+				}
+				if absInt(targetW-r.tile.lastDrawW) > 8 || absInt(targetH-r.tile.lastDrawH) > 8 {
+					r.img.Image = r.tile.prepareDisplayFrame(r.tile.sourceFrame)
+					r.img.Refresh()
+				}
+			}
+		}
+	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (r *callTileRenderer) MinSize() fyne.Size {
@@ -393,12 +508,15 @@ func (r *callTileRenderer) Refresh() {
 	r.img.ScaleMode = canvas.ImageScaleFastest
 
 	if (p.HasVideo || p.IsScreen) && p.Frame != nil {
-		r.img.Image = p.Frame
+		r.tile.sourceFrame = p.Frame
+		r.img.Image = r.tile.prepareDisplayFrame(p.Frame)
 		r.videoBg.Show()
 		r.img.Show()
 		r.avatar.Hide()
 		r.img.Refresh()
 	} else {
+		r.tile.sourceFrame = nil
+		r.tile.lastDrawW, r.tile.lastDrawH = 0, 0
 		r.img.Image = nil
 		r.videoBg.Hide()
 		r.img.Hide()
