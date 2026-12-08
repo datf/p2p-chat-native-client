@@ -111,7 +111,8 @@ func (s *Server) handleDMSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]string{"status": "sent", "target": peer})
+	msgID := s.lastSelfMessageID(peer)
+	writeJSON(w, map[string]string{"status": "sent", "target": peer, "msg_id": msgID})
 }
 
 func (s *Server) handleDMMessages(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +129,8 @@ func (s *Server) handleDMMessages(w http.ResponseWriter, r *http.Request) {
 				Text:      m.Text,
 				Timestamp: m.Timestamp.UnixMilli(),
 				IsSelf:    m.IsSelf,
+				Edited:    m.Edited,
+				Deleted:   m.Deleted,
 			})
 		}
 	}

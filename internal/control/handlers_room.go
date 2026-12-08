@@ -173,7 +173,18 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]string{"status": "sent", "scope_id": scope})
+	msgID := s.lastSelfMessageID(scope)
+	writeJSON(w, map[string]string{"status": "sent", "scope_id": scope, "msg_id": msgID})
+}
+
+func (s *Server) lastSelfMessageID(scopeID string) string {
+	msgs := s.state.MessagesSnapshot(scopeID)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].IsSelf && msgs[i].Kind == store.MessageText && msgs[i].ID != "" {
+			return msgs[i].ID
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
