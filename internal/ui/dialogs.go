@@ -118,3 +118,20 @@ func ShowLeaveConfirmDialog(win fyne.Window, onLeave func()) {
 		win,
 	).Show()
 }
+
+// ShowDeleteMessageDialog confirms before broadcasting a signed delete tombstone.
+func ShowDeleteMessageDialog(win fyne.Window, onConfirm func()) {
+	d := dialog.NewConfirm(
+		"Delete Message?",
+		"Delete this message for everyone in the conversation?",
+		func(ok bool) {
+			if ok && onConfirm != nil {
+				onConfirm()
+			}
+		},
+		win,
+	)
+	d.SetConfirmText("Delete")
+	d.SetConfirmImportance(widget.DangerImportance)
+	d.Show()
+}

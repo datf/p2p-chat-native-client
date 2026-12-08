@@ -387,6 +387,74 @@ func (s *AppState) AppendSystemMessage(scopeID, text string) {
 	})
 }
 
+// EditMessage updates an existing text message in scopeID in place without bumping
+// unread counts or triggering incoming-message OS notifications.
+func (s *AppState) EditMessage(scopeID, msgID, newText string, editedAt time.Time) bool {
+	if msgID == "" {
+		return false
+	}
+	if scopeID == "" {
+		scopeID = "main"
+	}
+	if editedAt.IsZero() {
+		editedAt = time.Now()
+	}
+	s.mu.Lock()
+	list := s.messages[scopeID]
+	updated := false
+	for i := range list {
+		if list[i].ID == msgID {
+			if list[i].Deleted || list[i].Kind != MessageText {
+				break
+			}
+			list[i].Text = newText
+			list[i].Edited = true
+			list[i].EditedAt = editedAt
+			s.messages[scopeID] = list
+			updated = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if updated {
+		s.notify(TopicMessages)
+	}
+	return updated
+}
+
+// DeleteMessage replaces an existing message in scopeID with a deleted tombstone
+// without bumping unread counts or triggering incoming-message OS notifications.
+func (s *AppState) DeleteMessage(scopeID, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	if scopeID == "" {
+		scopeID = "main"
+	}
+	s.mu.Lock()
+	list := s.messages[scopeID]
+	updated := false
+	for i := range list {
+		if list[i].ID == msgID {
+			if list[i].Deleted {
+				break
+			}
+			list[i].Text = ""
+			list[i].Edited = false
+			list[i].EditedAt = time.Time{}
+			list[i].Deleted = true
+			s.messages[scopeID] = list
+			updated = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if updated {
+		s.notify(TopicMessages)
+	}
+	return updated
+}
+
 // UpdateAttachment updates progress or completion state for fileID across scopes.
 func (s *AppState) UpdateAttachment(fileID string, mutate func(m *MessageItem)) bool {
 	s.mu.Lock()

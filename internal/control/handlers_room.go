@@ -192,9 +192,52 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			Text:      m.Text,
 			Timestamp: m.Timestamp.UnixMilli(),
 			IsSelf:    m.IsSelf,
+			Edited:    m.Edited,
+			Deleted:   m.Deleted,
 		})
 	}
 	writeJSON(w, out)
+}
+
+func (s *Server) handleMessageEdit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScopeID string `json:"scope_id"`
+		MsgID   string `json:"msg_id"`
+		Text    string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	scope := body.ScopeID
+	if scope == "" {
+		scope = "main"
+	}
+	if err := s.mgr.EditMessage(scope, body.MsgID, body.Text); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "edited", "scope_id": scope, "msg_id": body.MsgID})
+}
+
+func (s *Server) handleMessageDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScopeID string `json:"scope_id"`
+		MsgID   string `json:"msg_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	scope := body.ScopeID
+	if scope == "" {
+		scope = "main"
+	}
+	if err := s.mgr.DeleteMessage(scope, body.MsgID); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "deleted", "scope_id": scope, "msg_id": body.MsgID})
 }
 
 func (s *Server) handleShareFile(w http.ResponseWriter, r *http.Request) {

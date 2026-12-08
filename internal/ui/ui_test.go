@@ -452,3 +452,96 @@ func TestComputeDrawnVideoPixelsAndSinglePanePinGuard(t *testing.T) {
 		t.Fatalf("expected stale pin to clear when down to 1 participant, got pinned=%q", stage.pinnedPeerAddr)
 	}
 }
+
+func TestMessageRowMenuInlineEditAndAttachParity(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	win := test.NewWindow(nil)
+	defer win.Close()
+	win.Resize(fyne.NewSize(800, 600))
+
+	// 1. ChatMultiLineEntry Escape triggers OnCancel.
+	cancelled := false
+	entry := NewChatMultiLineEntry(nil)
+	entry.OnCancel = func() { cancelled = true }
+	entry.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	if !cancelled {
+		t.Fatal("expected Escape to trigger OnCancel")
+	}
+
+	// 2. MessageRowWidget hover ⋮ (desktop vs mobile) & SecondaryTappable.
+	var menuOpenedID string
+	deskRow := NewMessageRowWidget(false, func(item store.MessageItem, _ fyne.Position) {
+		menuOpenedID = item.ID
+	})
+	deskRow.boundItem = store.MessageItem{ID: "m1", Kind: store.MessageText, Text: "hi", IsSelf: true}
+	deskRow.menuAllowed = true
+	deskRow.MouseIn(&desktop.MouseEvent{})
+	if !deskRow.menuBtn.Visible() {
+		t.Fatal("expected desktop hover to show ⋮ menu button")
+	}
+	deskRow.ResetHover()
+	if deskRow.menuBtn.Visible() {
+		t.Fatal("expected ResetHover to hide ⋮ menu button")
+	}
+	deskRow.TappedSecondary(&fyne.PointEvent{AbsolutePosition: fyne.NewPos(40, 40)})
+	if menuOpenedID != "m1" {
+		t.Fatalf("expected TappedSecondary to open menu for m1, got %q", menuOpenedID)
+	}
+
+	mobRow := NewMessageRowWidget(true, nil)
+	mobRow.menuAllowed = true
+	mobRow.MouseIn(&desktop.MouseEvent{})
+	if mobRow.menuBtn.Visible() {
+		t.Fatal("expected mobile row to keep ⋮ button hidden")
+	}
+
+	// 3. ShowMessageContextPopUp ignores system and deleted messages, opens for text.
+	if pop := ShowMessageContextPopUp(win, store.MessageItem{Kind: store.MessageSystem}, false, fyne.NewPos(10, 10), MessageMenuCallbacks{}); pop != nil {
+		t.Fatal("expected nil popup for system message")
+	}
+	if pop := ShowMessageContextPopUp(win, store.MessageItem{Kind: store.MessageText, Deleted: true}, false, fyne.NewPos(10, 10), MessageMenuCallbacks{}); pop != nil {
+		t.Fatal("expected nil popup for deleted message")
+	}
+	pop := ShowMessageContextPopUp(win, store.MessageItem{ID: "m1", Kind: store.MessageText, Text: "hello", IsSelf: true}, false, fyne.NewPos(10, 10), MessageMenuCallbacks{})
+	if pop == nil {
+		t.Fatal("expected non-nil popup for self text message")
+	}
+	pop.Hide()
+
+	// 4. ChatFeedView SetAttachEnabled DM parity & inline edit draft preservation.
+	st := store.NewAppState()
+	var editedID, editedText string
+	feed := NewChatFeedView(win, st, false, ChatFeedCallbacks{
+		OnEdit: func(msgID, newText string) {
+			editedID, editedText = msgID, newText
+		},
+	})
+	feed.SetAttachEnabled(false)
+	if !feed.AttachBtn.Disabled() {
+		t.Fatal("expected AttachBtn disabled when SetAttachEnabled(false)")
+	}
+	feed.SetEvictedLockout(false)
+	if !feed.AttachBtn.Disabled() {
+		t.Fatal("expected AttachBtn to stay disabled in DM after SetEvictedLockout(false)")
+	}
+	feed.SetAttachEnabled(true)
+	if feed.AttachBtn.Disabled() {
+		t.Fatal("expected AttachBtn enabled in unlocked group room")
+	}
+
+	msg1 := store.MessageItem{ID: "m1", ScopeID: "main", Kind: store.MessageText, Text: "original", IsSelf: true}
+	feed.RefreshMessages("main", []store.MessageItem{msg1})
+	feed.StartEdit(msg1)
+	feed.editingDraft = "updated text"
+	// Incoming message from another peer must not clear or overwrite active draft.
+	msg2 := store.MessageItem{ID: "m2", ScopeID: "main", Kind: store.MessageText, Text: "peer msg", IsSelf: false}
+	feed.RefreshMessages("main", []store.MessageItem{msg1, msg2})
+	if feed.editingMsgID != "m1" || feed.editingDraft != "updated text" {
+		t.Fatalf("expected edit draft preserved across RefreshMessages, got id=%q draft=%q", feed.editingMsgID, feed.editingDraft)
+	}
+	feed.commitEdit()
+	if editedID != "m1" || editedText != "updated text" {
+		t.Fatalf("expected OnEdit(m1, updated text), got (%q, %q)", editedID, editedText)
+	}
+}

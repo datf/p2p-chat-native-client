@@ -63,6 +63,9 @@ type MessageItem struct {
 	ShortAuthor    string
 	Text           string
 	Timestamp      time.Time
+	Edited         bool
+	EditedAt       time.Time
+	Deleted        bool
 	IsSelf         bool
 	FileID         string
 	FileName       string

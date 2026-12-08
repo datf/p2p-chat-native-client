@@ -102,6 +102,66 @@ func (m *Manager) SendMessage(scopeID, text string) error {
 	return nil
 }
 
+type messageEditor interface {
+	EditMessage(targetMsgID, newText string) (*cot.Envelope, error)
+}
+
+type messageDeleter interface {
+	DeleteMessage(targetMsgID string) (*cot.Envelope, error)
+}
+
+// EditMessage broadcasts a signed edit mutation for msgID in scopeID ("main" or DM peer).
+func (m *Manager) EditMessage(scopeID, msgID, newText string) error {
+	newText = strings.TrimSpace(newText)
+	if msgID == "" || newText == "" {
+		return errors.New("message ID and text are required")
+	}
+	if scopeID != "" && scopeID != "main" {
+		return m.EditDMMessage(scopeID, msgID, newText)
+	}
+	m.mu.RLock()
+	node := m.node
+	m.mu.RUnlock()
+	if node == nil {
+		return errors.New("not connected to a room")
+	}
+	editor, ok := any(node).(messageEditor)
+	if !ok {
+		return errors.New("message editing requires an updated cotilla-protocol version")
+	}
+	env, err := editor.EditMessage(msgID, newText)
+	if err != nil {
+		return err
+	}
+	m.state.EditMessage("main", msgID, newText, time.UnixMilli(env.Timestamp))
+	return nil
+}
+
+// DeleteMessage broadcasts a signed delete tombstone for msgID in scopeID ("main" or DM peer).
+func (m *Manager) DeleteMessage(scopeID, msgID string) error {
+	if msgID == "" {
+		return errors.New("message ID is required")
+	}
+	if scopeID != "" && scopeID != "main" {
+		return m.DeleteDMMessage(scopeID, msgID)
+	}
+	m.mu.RLock()
+	node := m.node
+	m.mu.RUnlock()
+	if node == nil {
+		return errors.New("not connected to a room")
+	}
+	deleter, ok := any(node).(messageDeleter)
+	if !ok {
+		return errors.New("message deletion requires an updated cotilla-protocol version")
+	}
+	if _, err := deleter.DeleteMessage(msgID); err != nil {
+		return err
+	}
+	m.state.DeleteMessage("main", msgID)
+	return nil
+}
+
 // RotateKey advances the room's MLS TreeKEM epoch key for forward secrecy.
 func (m *Manager) RotateKey() error {
 	m.mu.RLock()

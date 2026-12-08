@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,16 @@ var DefaultSTUNURLs = []string{
 	"stun:stun.cloudflare.com:3478",
 }
 
+type dmMsgRecord struct {
+	Author  string
+	Deleted bool
+}
+
 type dmEntry struct {
 	PeerAddr string
 	RoomID   string
 	RoomKey  cot.RoomKey
+	Msgs     map[string]dmMsgRecord
 }
 
 type pendingInviteEntry struct {
@@ -404,7 +411,7 @@ func (m *Manager) teardownRoomLocked() {
 }
 
 func (m *Manager) buildHooks() cot.Hooks {
-	return cot.Hooks{
+	hooks := cot.Hooks{
 		OnMessage:            m.handleRoomMessage,
 		OnAttachmentOffer:    m.handleAttachmentOffer,
 		OnAttachmentProgress: m.handleAttachmentProgress,
@@ -426,6 +433,32 @@ func (m *Manager) buildHooks() cot.Hooks {
 			m.dbg.Log(debuglog.ProtoSystem, debuglog.DirInternal, "node", "self", "log", msg, "")
 		},
 	}
+	setOptionalHook(&hooks, "OnMessageEdit", m.handleRoomMessageEdit)
+	setOptionalHook(&hooks, "OnMessageDelete", m.handleRoomMessageDelete)
+	return hooks
+}
+
+// setOptionalHook wires cot.Hooks callbacks added after cotilla-protocol v0.0.8
+// so standalone builds against v0.0.8 continue to compile until a new tag is published.
+func setOptionalHook(hooks *cot.Hooks, field string, fn any) {
+	v := reflect.ValueOf(hooks).Elem().FieldByName(field)
+	if v.IsValid() && v.CanSet() && reflect.TypeOf(fn).AssignableTo(v.Type()) {
+		v.Set(reflect.ValueOf(fn))
+	}
+}
+
+func (m *Manager) handleRoomMessageEdit(env *cot.Envelope, targetMsgID, newText string) {
+	if env == nil || targetMsgID == "" {
+		return
+	}
+	m.state.EditMessage("main", targetMsgID, newText, time.UnixMilli(env.Timestamp))
+}
+
+func (m *Manager) handleRoomMessageDelete(env *cot.Envelope, targetMsgID string) {
+	if env == nil || targetMsgID == "" {
+		return
+	}
+	m.state.DeleteMessage("main", targetMsgID)
 }
 
 func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {

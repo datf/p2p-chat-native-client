@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -24,6 +23,9 @@ const maxInlinePreviewBytes = 15 << 20 // 15 MiB
 // ChatFeedCallbacks groups user actions triggered from the chat feed.
 type ChatFeedCallbacks struct {
 	OnSend           func(text string)
+	OnEdit           func(msgID, newText string)
+	OnDelete         func(msgID string)
+	OnCopied         func()
 	OnAttach         func()
 	OnDownload       func(fileID string)
 	OnCancelDownload func(fileID string)
@@ -54,19 +56,30 @@ type ChatFeedView struct {
 	EpochBadge  *widget.Label
 	PeerBadge   *widget.Label
 
-	mobile     bool
-	messages   []store.MessageItem
-	cb         ChatFeedCallbacks
-	thumbMu    sync.RWMutex
-	thumbCache map[string]image.Image
+	win              fyne.Window
+	mobile           bool
+	locked           bool
+	attachAllowed    bool
+	lastScopeID      string
+	lastTailID       string
+	editingMsgID     string
+	editingOriginal  string
+	editingDraft     string
+	editFocusPending bool
+	messages         []store.MessageItem
+	cb               ChatFeedCallbacks
+	thumbMu          sync.RWMutex
+	thumbCache       map[string]image.Image
 }
 
 // NewChatFeedView constructs the chat feed bound to state and callbacks.
 func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb ChatFeedCallbacks) *ChatFeedView {
 	v := &ChatFeedView{
-		mobile:     mobile,
-		cb:         cb,
-		thumbCache: make(map[string]image.Image),
+		win:           win,
+		mobile:        mobile,
+		attachAllowed: true,
+		cb:            cb,
+		thumbCache:    make(map[string]image.Image),
 	}
 
 	titleLbl := widget.NewLabelWithData(state.ActiveSessionTitle)
@@ -121,29 +134,13 @@ func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb Cha
 	v.MessageList = widget.NewList(
 		func() int { return len(v.messages) },
 		func() fyne.CanvasObject {
-			author := widget.NewLabelWithStyle("author", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-			ts := widget.NewLabel("00:00")
-			body := widget.NewLabel("message")
-			body.Wrapping = fyne.TextWrapWord
-			prog := widget.NewProgressBar()
-			prog.Hide()
-			actionBtn := widget.NewButton("Download", nil)
-			actionBtn.Hide()
-			secondBtn := widget.NewButton("Open", nil)
-			secondBtn.Hide()
-			preview := canvas.NewImageFromImage(nil)
-			preview.FillMode = canvas.ImageFillContain
-			preview.ScaleMode = canvas.ImageScaleSmooth
-			preview.SetMinSize(fyne.NewSize(220, 140))
-			preview.Hide()
-			topRow := container.NewHBox(author, ts, layout.NewSpacer(), secondBtn, actionBtn)
-			return container.NewVBox(topRow, body, prog, preview)
+			return NewMessageRowWidget(v.mobile, v.openMessageMenu)
 		},
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
 			if id < 0 || id >= len(v.messages) {
 				return
 			}
-			v.bindMessageRow(id, v.messages[id], obj.(*fyne.Container))
+			v.bindMessageRow(id, v.messages[id], obj.(*MessageRowWidget))
 		},
 	)
 
@@ -175,32 +172,108 @@ func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb Cha
 	return v
 }
 
-func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageItem, box *fyne.Container) {
-	topRow := box.Objects[0].(*fyne.Container)
-	authorLbl := topRow.Objects[0].(*widget.Label)
-	tsLbl := topRow.Objects[1].(*widget.Label)
-	secondBtn := topRow.Objects[3].(*widget.Button)
-	actionBtn := topRow.Objects[4].(*widget.Button)
-	bodyLbl := box.Objects[1].(*widget.Label)
-	prog := box.Objects[2].(*widget.ProgressBar)
-	preview := box.Objects[3].(*canvas.Image)
+func (v *ChatFeedView) openMessageMenu(item store.MessageItem, pos fyne.Position) {
+	ShowMessageContextPopUp(v.win, item, v.locked, pos, MessageMenuCallbacks{
+		OnCopied: v.cb.OnCopied,
+		OnEdit: func(it store.MessageItem) {
+			v.StartEdit(it)
+		},
+		OnDelete: func(it store.MessageItem) {
+			if v.cb.OnDelete != nil {
+				v.cb.OnDelete(it.ID)
+			}
+		},
+	})
+}
 
-	tsLbl.SetText(m.Timestamp.Format("15:04"))
-	prog.Hide()
-	actionBtn.Hide()
-	secondBtn.Hide()
-	preview.Hide()
+// StartEdit enters inline edit mode for item.
+func (v *ChatFeedView) StartEdit(item store.MessageItem) {
+	if item.ID == "" || !item.IsSelf || item.Kind != store.MessageText || item.Deleted || v.locked {
+		return
+	}
+	v.editingMsgID = item.ID
+	v.editingOriginal = item.Text
+	v.editingDraft = item.Text
+	v.editFocusPending = true
+	v.MessageList.Refresh()
+}
+
+// CancelEdit exits inline edit mode without broadcasting any changes.
+func (v *ChatFeedView) CancelEdit() {
+	if v.editingMsgID == "" {
+		return
+	}
+	v.editingMsgID = ""
+	v.editingOriginal = ""
+	v.editingDraft = ""
+	v.editFocusPending = false
+	v.MessageList.Refresh()
+}
+
+func (v *ChatFeedView) commitEdit() {
+	msgID := v.editingMsgID
+	if msgID == "" {
+		return
+	}
+	trimmed := strings.TrimSpace(v.editingDraft)
+	if trimmed == "" || trimmed == strings.TrimSpace(v.editingOriginal) {
+		v.CancelEdit()
+		return
+	}
+	v.editingMsgID = ""
+	v.editingOriginal = ""
+	v.editingDraft = ""
+	v.editFocusPending = false
+	v.MessageList.Refresh()
+	if v.cb.OnEdit != nil {
+		v.cb.OnEdit(msgID, trimmed)
+	}
+}
+
+func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageItem, row *MessageRowWidget) {
+	if row.boundMsgID != m.ID {
+		row.ResetHover()
+	}
+	row.boundMsgID = m.ID
+	row.boundItem = m
+	row.menuAllowed = m.Kind != store.MessageSystem && !m.Deleted
+
+	tsText := m.Timestamp.Format("15:04")
+	if m.Edited && !m.Deleted {
+		tsText += " (edited)"
+	}
+	row.tsLbl.SetText(tsText)
+	row.prog.Hide()
+	row.actionBtn.Hide()
+	row.secondBtn.Hide()
+	row.preview.Hide()
+
+	isEditing := m.ID != "" && m.ID == v.editingMsgID && m.Kind == store.MessageText && !m.Deleted && !v.locked
+	row.editing = isEditing
+
+	var customHeight float32
 
 	switch m.Kind {
 	case store.MessageSystem:
-		authorLbl.SetText("System")
-		bodyLbl.SetText(m.Text)
+		row.authorLbl.SetText("System")
+		row.bodyLbl.TextStyle = fyne.TextStyle{}
+		row.bodyLbl.Importance = widget.MediumImportance
+		row.bodyLbl.SetText(m.Text)
+		row.editBox.Hide()
+		row.bodyLbl.Show()
+		row.boundEditMsgID = ""
 	case store.MessageAttachment:
 		author := m.ShortAuthor
 		if m.IsSelf {
 			author += " (You)"
 		}
-		authorLbl.SetText(author)
+		row.authorLbl.SetText(author)
+		row.bodyLbl.TextStyle = fyne.TextStyle{}
+		row.bodyLbl.Importance = widget.MediumImportance
+		row.editBox.Hide()
+		row.bodyLbl.Show()
+		row.boundEditMsgID = ""
+
 		summary := fmt.Sprintf("[File] %s (%s)", m.FileName, formatByteSize(m.FileSize))
 		if m.IsDownloading && m.TotalChunks > 0 {
 			summary = fmt.Sprintf("[File] %s (%s) — %d/%d chunks", m.FileName, formatByteSize(m.FileSize), m.ReceivedChunks, m.TotalChunks)
@@ -209,56 +282,56 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		} else if m.Verified {
 			summary += " ✓"
 		}
-		bodyLbl.SetText(summary)
+		row.bodyLbl.SetText(summary)
 
 		if m.IsDownloading {
-			prog.SetValue(m.Progress)
-			prog.Show()
+			row.prog.SetValue(m.Progress)
+			row.prog.Show()
 			fileID := m.FileID
-			actionBtn.SetText("Cancel")
-			actionBtn.OnTapped = func() {
+			row.actionBtn.SetText("Cancel")
+			row.actionBtn.OnTapped = func() {
 				if v.cb.OnCancelDownload != nil {
 					v.cb.OnCancelDownload(fileID)
 				}
 			}
-			actionBtn.Show()
+			row.actionBtn.Show()
 		} else if m.IsOffer && !m.Verified {
 			fileID := m.FileID
 			if m.DownloadError != "" {
-				actionBtn.SetText("Retry")
+				row.actionBtn.SetText("Retry")
 			} else {
-				actionBtn.SetText("Download")
+				row.actionBtn.SetText("Download")
 			}
-			actionBtn.OnTapped = func() {
+			row.actionBtn.OnTapped = func() {
 				if v.cb.OnDownload != nil {
 					v.cb.OnDownload(fileID)
 				}
 			}
-			actionBtn.Show()
+			row.actionBtn.Show()
 		} else if m.Verified {
 			itemCopy := m
 			if m.LocalPath != "" {
-				secondBtn.SetText("Open")
-				secondBtn.OnTapped = func() {
+				row.secondBtn.SetText("Open")
+				row.secondBtn.OnTapped = func() {
 					if v.cb.OnOpenFile != nil {
 						v.cb.OnOpenFile(itemCopy)
 					}
 				}
-				secondBtn.Show()
+				row.secondBtn.Show()
 			}
-			actionBtn.SetText("Save File")
-			actionBtn.OnTapped = func() {
+			row.actionBtn.SetText("Save File")
+			row.actionBtn.OnTapped = func() {
 				if v.cb.OnSaveFile != nil {
 					v.cb.OnSaveFile(itemCopy)
 				}
 			}
-			actionBtn.Show()
+			row.actionBtn.Show()
 
 			if img := v.loadInlinePreview(m); img != nil {
-				preview.Image = img
-				preview.Show()
-				preview.Refresh()
-				v.MessageList.SetItemHeight(rowID, 210)
+				row.preview.Image = img
+				row.preview.Show()
+				row.preview.Refresh()
+				customHeight = 210
 			}
 		}
 	default:
@@ -266,8 +339,55 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		if m.IsSelf {
 			author += " (You)"
 		}
-		authorLbl.SetText(author)
-		bodyLbl.SetText(m.Text)
+		row.authorLbl.SetText(author)
+
+		if isEditing {
+			row.bodyLbl.Hide()
+			row.editBox.Show()
+			if row.boundEditMsgID != m.ID {
+				row.boundEditMsgID = m.ID
+				row.suppressEditChange = true
+				row.editEntry.SetText(v.editingDraft)
+				row.suppressEditChange = false
+			}
+			row.editEntry.OnSend = v.commitEdit
+			row.editEntry.OnCancel = v.CancelEdit
+			row.saveBtn.OnTapped = v.commitEdit
+			row.cancelBtn.OnTapped = v.CancelEdit
+			idCopy := rowID
+			row.editEntry.OnChanged = func(s string) {
+				if row.suppressEditChange {
+					return
+				}
+				v.editingDraft = s
+				row.editEntry.Refresh()
+				v.MessageList.SetItemHeight(idCopy, row.MinSize().Height)
+			}
+			if v.editFocusPending && v.win != nil && v.win.Canvas() != nil {
+				v.editFocusPending = false
+				v.win.Canvas().Focus(row.editEntry)
+			}
+		} else {
+			row.boundEditMsgID = ""
+			row.editBox.Hide()
+			row.bodyLbl.Show()
+			if m.Deleted {
+				row.bodyLbl.TextStyle = fyne.TextStyle{Italic: true}
+				row.bodyLbl.Importance = widget.LowImportance
+				row.bodyLbl.SetText("Message deleted")
+			} else {
+				row.bodyLbl.TextStyle = fyne.TextStyle{}
+				row.bodyLbl.Importance = widget.MediumImportance
+				row.bodyLbl.SetText(m.Text)
+			}
+		}
+	}
+
+	row.syncMenuBtnVisibility()
+	if customHeight > 0 {
+		v.MessageList.SetItemHeight(rowID, customHeight)
+	} else {
+		v.MessageList.SetItemHeight(rowID, row.MinSize().Height)
 	}
 }
 
@@ -296,18 +416,65 @@ func (v *ChatFeedView) loadInlinePreview(m store.MessageItem) image.Image {
 	return decoded
 }
 
-// RefreshMessages updates the virtualized message feed and scrolls to bottom.
-func (v *ChatFeedView) RefreshMessages(items []store.MessageItem) {
+// RefreshMessages updates the virtualized message feed and scrolls to bottom
+// only when switching scopes or when a new message is appended at the tail.
+func (v *ChatFeedView) RefreshMessages(scopeID string, items []store.MessageItem) {
+	scopeChanged := scopeID != v.lastScopeID
+	prevLen := len(v.messages)
+	prevTailID := v.lastTailID
+
+	newTailID := ""
+	if len(items) > 0 {
+		newTailID = items[len(items)-1].ID
+	}
+
+	if scopeChanged && v.editingMsgID != "" {
+		v.editingMsgID = ""
+		v.editingOriginal = ""
+		v.editingDraft = ""
+		v.editFocusPending = false
+	} else if v.editingMsgID != "" {
+		found := false
+		for _, it := range items {
+			if it.ID == v.editingMsgID && !it.Deleted {
+				found = true
+				break
+			}
+		}
+		if !found {
+			v.editingMsgID = ""
+			v.editingOriginal = ""
+			v.editingDraft = ""
+			v.editFocusPending = false
+		}
+	}
+
+	v.lastScopeID = scopeID
+	v.lastTailID = newTailID
 	v.messages = append([]store.MessageItem(nil), items...)
 	v.MessageList.Refresh()
-	if len(v.messages) > 0 {
+
+	shouldScroll := len(v.messages) > 0 && (scopeChanged || (len(v.messages) > prevLen && newTailID != "" && newTailID != prevTailID))
+	if shouldScroll {
 		v.MessageList.ScrollToBottom()
+	}
+}
+
+// SetAttachEnabled toggles the Attach button (enabled only in unlocked group rooms, disabled in 1:1 DMs).
+func (v *ChatFeedView) SetAttachEnabled(enabled bool) {
+	v.attachAllowed = enabled
+	if enabled && !v.locked {
+		v.AttachBtn.Enable()
+	} else {
+		v.AttachBtn.Disable()
 	}
 }
 
 // SetEvictedLockout toggles the eviction banner and composer disablement for the group room.
 func (v *ChatFeedView) SetEvictedLockout(locked bool) {
+	v.locked = locked
 	if locked {
+		v.CancelEdit()
 		v.EvictBanner.Show()
 		v.Input.Disable()
 		v.SendBtn.Disable()
@@ -316,7 +483,11 @@ func (v *ChatFeedView) SetEvictedLockout(locked bool) {
 		v.EvictBanner.Hide()
 		v.Input.Enable()
 		v.SendBtn.Enable()
-		v.AttachBtn.Enable()
+		if v.attachAllowed {
+			v.AttachBtn.Enable()
+		} else {
+			v.AttachBtn.Disable()
+		}
 	}
 }
 

@@ -30,6 +30,8 @@ type messageDTO struct {
 	Text      string `json:"text"`
 	Timestamp int64  `json:"timestamp"`
 	IsSelf    bool   `json:"is_self"`
+	Edited    bool   `json:"edited,omitempty"`
+	Deleted   bool   `json:"deleted,omitempty"`
 }
 
 type attachmentDTO struct {
@@ -95,6 +97,8 @@ func (s *Server) Handler() http.Handler {
 	// Group chat & on-demand attachments
 	mux.HandleFunc("/send", s.handleSend)
 	mux.HandleFunc("/messages", s.handleMessages)
+	mux.HandleFunc("/message/edit", s.handleMessageEdit)
+	mux.HandleFunc("/message/delete", s.handleMessageDelete)
 	mux.HandleFunc("/share-file", s.handleShareFile)
 	mux.HandleFunc("/offers", s.handleOffers)
 	mux.HandleFunc("/download-file", s.handleDownloadFile)

@@ -14,6 +14,7 @@ import (
 type ChatMultiLineEntry struct {
 	widget.Entry
 	OnSend    func()
+	OnCancel  func()
 	maxLines  int
 	shiftHeld bool
 }
@@ -64,8 +65,15 @@ func (e *ChatMultiLineEntry) isShiftActive() bool {
 	return false
 }
 
-// TypedKey submits on plain Enter/Return and inserts a newline on Shift+Enter.
+// TypedKey submits on plain Enter/Return, inserts a newline on Shift+Enter,
+// and cancels inline editing on Escape.
 func (e *ChatMultiLineEntry) TypedKey(ev *fyne.KeyEvent) {
+	if ev != nil && ev.Name == fyne.KeyEscape {
+		if e.OnCancel != nil {
+			e.OnCancel()
+		}
+		return
+	}
 	if ev != nil && (ev.Name == fyne.KeyReturn || ev.Name == fyne.KeyEnter) {
 		if e.isShiftActive() {
 			e.Entry.TypedKey(ev)

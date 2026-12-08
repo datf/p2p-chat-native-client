@@ -91,6 +91,24 @@ func (m *Manager) DMSessions() map[string]string {
 	return out
 }
 
+type dmChatPayload struct {
+	Type        string `json:"type"`
+	Text        string `json:"text,omitempty"`
+	TargetMsgID string `json:"target_msg_id,omitempty"`
+}
+
+type dmMessageSender interface {
+	SendDMMessage(peer, roomID, text string) (*cot.Envelope, error)
+}
+
+type dmMessageEditor interface {
+	EditDMMessage(peer, roomID, targetMsgID, newText string) (*cot.Envelope, error)
+}
+
+type dmMessageDeleter interface {
+	DeleteDMMessage(peer, roomID, targetMsgID string) (*cot.Envelope, error)
+}
+
 // SendDMMessage encrypts and sends a 1:1 DM envelope over the isolated DM scope.
 func (m *Manager) SendDMMessage(peerAddr, text string) error {
 	m.mu.RLock()
@@ -104,21 +122,31 @@ func (m *Manager) SendDMMessage(peerAddr, text string) error {
 	if !ok {
 		return fmt.Errorf("no active DM session with %s", store.ShortAddr(peerAddr))
 	}
-	plain, err := json.Marshal(cot.ChatPayload{Type: "chat", Text: text})
-	if err != nil {
-		return err
+	var env *cot.Envelope
+	if sender, has := any(node).(dmMessageSender); has {
+		var err error
+		env, err = sender.SendDMMessage(peerAddr, entry.RoomID, text)
+		if err != nil {
+			return err
+		}
+	} else {
+		plain, err := json.Marshal(dmChatPayload{Type: "chat", Text: text})
+		if err != nil {
+			return err
+		}
+		env, err = cot.NewEnvelope(id, entry.RoomID, entry.RoomKey, plain)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		if err := node.SendViaRelay(peerAddr, "dm", raw); err != nil {
+			return err
+		}
 	}
-	env, err := cot.NewEnvelope(id, entry.RoomID, entry.RoomKey, plain)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
-	if err := node.SendViaRelay(peerAddr, "dm", raw); err != nil {
-		return err
-	}
+	m.recordDMMessageAuthor(peerAddr, env.ID(), id.Address())
 	m.state.AppendMessage(store.MessageItem{
 		ID:          env.ID(),
 		ScopeID:     peerAddr,
@@ -130,6 +158,113 @@ func (m *Manager) SendDMMessage(peerAddr, text string) error {
 		IsSelf:      true,
 	})
 	return nil
+}
+
+// EditDMMessage sends a signed edit mutation for a 1:1 DM message.
+func (m *Manager) EditDMMessage(peerAddr, msgID, newText string) error {
+	m.mu.RLock()
+	node := m.node
+	id := m.id
+	entry, ok := m.dmByPeer[peerAddr]
+	m.mu.RUnlock()
+	if node == nil || id == nil {
+		return errors.New("not connected to a room")
+	}
+	if !ok {
+		return fmt.Errorf("no active DM session with %s", store.ShortAddr(peerAddr))
+	}
+	var env *cot.Envelope
+	if editor, has := any(node).(dmMessageEditor); has {
+		var err error
+		env, err = editor.EditDMMessage(peerAddr, entry.RoomID, msgID, newText)
+		if err != nil {
+			return err
+		}
+	} else {
+		plain, err := json.Marshal(dmChatPayload{Type: "edit", TargetMsgID: msgID, Text: newText})
+		if err != nil {
+			return err
+		}
+		env, err = cot.NewEnvelope(id, entry.RoomID, entry.RoomKey, plain)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		if err := node.SendViaRelay(peerAddr, "dm", raw); err != nil {
+			return err
+		}
+	}
+	m.state.EditMessage(peerAddr, msgID, newText, time.UnixMilli(env.Timestamp))
+	return nil
+}
+
+// DeleteDMMessage sends a signed delete tombstone for a 1:1 DM message.
+func (m *Manager) DeleteDMMessage(peerAddr, msgID string) error {
+	m.mu.RLock()
+	node := m.node
+	id := m.id
+	entry, ok := m.dmByPeer[peerAddr]
+	m.mu.RUnlock()
+	if node == nil || id == nil {
+		return errors.New("not connected to a room")
+	}
+	if !ok {
+		return fmt.Errorf("no active DM session with %s", store.ShortAddr(peerAddr))
+	}
+	if deleter, has := any(node).(dmMessageDeleter); has {
+		if _, err := deleter.DeleteDMMessage(peerAddr, entry.RoomID, msgID); err != nil {
+			return err
+		}
+	} else {
+		plain, err := json.Marshal(dmChatPayload{Type: "delete", TargetMsgID: msgID})
+		if err != nil {
+			return err
+		}
+		env, err := cot.NewEnvelope(id, entry.RoomID, entry.RoomKey, plain)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		if err := node.SendViaRelay(peerAddr, "dm", raw); err != nil {
+			return err
+		}
+	}
+	m.markDMMessageDeleted(peerAddr, msgID)
+	m.state.DeleteMessage(peerAddr, msgID)
+	return nil
+}
+
+func (m *Manager) recordDMMessageAuthor(peerAddr, msgID, author string) {
+	if peerAddr == "" || msgID == "" {
+		return
+	}
+	m.mu.Lock()
+	if entry, ok := m.dmByPeer[peerAddr]; ok {
+		if entry.Msgs == nil {
+			entry.Msgs = make(map[string]dmMsgRecord)
+		}
+		entry.Msgs[msgID] = dmMsgRecord{Author: author}
+		m.dmByPeer[peerAddr] = entry
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) markDMMessageDeleted(peerAddr, msgID string) {
+	m.mu.Lock()
+	if entry, ok := m.dmByPeer[peerAddr]; ok && entry.Msgs != nil {
+		if rec, exists := entry.Msgs[msgID]; exists {
+			rec.Deleted = true
+			entry.Msgs[msgID] = rec
+			m.dmByPeer[peerAddr] = entry
+		}
+	}
+	m.mu.Unlock()
 }
 
 // CloseDM closes an isolated 1:1 DM tab and unregisters its DM call scope.
@@ -155,7 +290,12 @@ func (m *Manager) registerDM(peerAddr, roomID, roomKeyStr string) error {
 		return err
 	}
 	m.mu.Lock()
-	m.dmByPeer[peerAddr] = dmEntry{PeerAddr: peerAddr, RoomID: roomID, RoomKey: rk}
+	m.dmByPeer[peerAddr] = dmEntry{
+		PeerAddr: peerAddr,
+		RoomID:   roomID,
+		RoomKey:  rk,
+		Msgs:     make(map[string]dmMsgRecord),
+	}
 	m.dmPeerByRoom[roomID] = peerAddr
 	node := m.node
 	m.mu.Unlock()
@@ -220,26 +360,72 @@ func (m *Manager) handleRelayPayload(from, relayType string, payload []byte) {
 		m.dbg.Log(debuglog.ProtoSystem, debuglog.DirIn, from, "self", "dm", fmt.Sprintf("DM verify failed: %v", err), "")
 		return
 	}
+	if env.AuthorPubKey != from {
+		m.dbg.Log(debuglog.ProtoSystem, debuglog.DirIn, from, "self", "dm", "DM author mismatch", "")
+		return
+	}
 	plain, err := env.Decrypt(entry.RoomKey)
 	if err != nil {
 		m.dbg.Log(debuglog.ProtoSystem, debuglog.DirIn, from, "self", "dm", fmt.Sprintf("DM decrypt failed: %v", err), "")
 		return
 	}
-	var chat cot.ChatPayload
+	var chat dmChatPayload
 	text := string(plain)
-	if err := json.Unmarshal(plain, &chat); err == nil && chat.Text != "" {
-		text = chat.Text
+	kind := "chat"
+	if err := json.Unmarshal(plain, &chat); err == nil {
+		if chat.Type != "" {
+			kind = chat.Type
+		}
+		if chat.Text != "" || kind == "edit" || kind == "delete" {
+			text = chat.Text
+		}
 	}
-	m.state.AppendMessage(store.MessageItem{
-		ID:          env.ID(),
-		ScopeID:     from,
-		Kind:        store.MessageText,
-		Author:      env.AuthorPubKey,
-		ShortAuthor: store.ShortAddr(env.AuthorPubKey),
-		Text:        text,
-		Timestamp:   time.UnixMilli(env.Timestamp),
-		IsSelf:      false,
-	})
+	switch kind {
+	case "edit":
+		if chat.TargetMsgID == "" || !m.verifyDMAuthor(from, chat.TargetMsgID, env.AuthorPubKey, false) {
+			return
+		}
+		m.state.EditMessage(from, chat.TargetMsgID, text, time.UnixMilli(env.Timestamp))
+	case "delete":
+		if chat.TargetMsgID == "" || !m.verifyDMAuthor(from, chat.TargetMsgID, env.AuthorPubKey, true) {
+			return
+		}
+		m.state.DeleteMessage(from, chat.TargetMsgID)
+	default:
+		m.recordDMMessageAuthor(from, env.ID(), env.AuthorPubKey)
+		m.state.AppendMessage(store.MessageItem{
+			ID:          env.ID(),
+			ScopeID:     from,
+			Kind:        store.MessageText,
+			Author:      env.AuthorPubKey,
+			ShortAuthor: store.ShortAddr(env.AuthorPubKey),
+			Text:        text,
+			Timestamp:   time.UnixMilli(env.Timestamp),
+			IsSelf:      false,
+		})
+	}
+}
+
+func (m *Manager) verifyDMAuthor(peerAddr, msgID, author string, markDeleted bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.dmByPeer[peerAddr]
+	if !ok || entry.Msgs == nil {
+		return false
+	}
+	rec, exists := entry.Msgs[msgID]
+	if !exists || rec.Author != author {
+		return false
+	}
+	if !markDeleted && rec.Deleted {
+		return false
+	}
+	if markDeleted {
+		rec.Deleted = true
+		entry.Msgs[msgID] = rec
+		m.dmByPeer[peerAddr] = entry
+	}
+	return true
 }
 
 // decodeDMEnvelope supports both raw cotilla.Envelope payloads (Svelte/WASM parity)

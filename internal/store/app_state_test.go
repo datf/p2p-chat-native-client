@@ -149,3 +149,65 @@ func TestAppStateCallCameraOffPeerDirectAndLastIncomingMessage(t *testing.T) {
 		t.Fatalf("expected LastIncomingMessage to remain dm-in-1 across SelectSession, got %+v", after)
 	}
 }
+
+func TestAppStateEditAndDeleteMessage(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	s := NewAppState()
+	s.StartRoom("room-1", "key-1", "#room=room-1&key=key-1", true, 1)
+	s.EnsureDMSession("peer-b", "dm-b", "key-b")
+
+	s.AppendMessage(MessageItem{
+		ID:        "m1",
+		ScopeID:   "peer-b",
+		Kind:      MessageText,
+		Author:    "peer-b",
+		Text:      "initial",
+		Timestamp: time.UnixMilli(1000),
+	})
+	sess, _ := s.SessionByID("peer-b")
+	if sess.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1, got %d", sess.UnreadCount)
+	}
+
+	// Editing must update text/flags without bumping unread or changing LastIncomingMessage.
+	editedAt := time.UnixMilli(2000)
+	if !s.EditMessage("peer-b", "m1", "updated", editedAt) {
+		t.Fatal("expected EditMessage to return true")
+	}
+	sess, _ = s.SessionByID("peer-b")
+	if sess.UnreadCount != 1 {
+		t.Fatalf("EditMessage must not bump UnreadCount, got %d", sess.UnreadCount)
+	}
+	msgs := s.MessagesSnapshot("peer-b")
+	var got MessageItem
+	for _, m := range msgs {
+		if m.ID == "m1" {
+			got = m
+		}
+	}
+	if got.Text != "updated" || !got.Edited || !got.EditedAt.Equal(editedAt) || got.Deleted {
+		t.Fatalf("unexpected message after edit: %+v", got)
+	}
+
+	// Deleting clears text/edited and sets Deleted=true; subsequent edits are rejected.
+	if !s.DeleteMessage("peer-b", "m1") {
+		t.Fatal("expected DeleteMessage to return true")
+	}
+	if s.EditMessage("peer-b", "m1", "after delete", time.UnixMilli(3000)) {
+		t.Fatal("expected EditMessage on deleted message to return false")
+	}
+	if s.DeleteMessage("peer-b", "m1") {
+		t.Fatal("expected duplicate DeleteMessage to return false")
+	}
+	msgs = s.MessagesSnapshot("peer-b")
+	for _, m := range msgs {
+		if m.ID == "m1" {
+			got = m
+		}
+	}
+	if got.Text != "" || got.Edited || !got.Deleted {
+		t.Fatalf("unexpected message after delete: %+v", got)
+	}
+}

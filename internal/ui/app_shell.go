@@ -177,6 +177,7 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 	sh.applyTheme()
 	sh.buildViews()
 	sh.bindState()
+	win.SetOnDropped(sh.handleDroppedFiles)
 	win.SetOnClosed(func() {
 		sh.quitApp()
 	})
@@ -440,6 +441,21 @@ func (s *AppShell) buildViews() {
 				dialog.ShowError(err, s.Win)
 			}
 		},
+		OnEdit: func(msgID, newText string) {
+			scope, _ := s.State.ActiveSessionID.Get()
+			if err := s.Manager.EditMessage(scope, msgID, newText); err != nil {
+				dialog.ShowError(err, s.Win)
+			}
+		},
+		OnDelete: func(msgID string) {
+			scope, _ := s.State.ActiveSessionID.Get()
+			if err := s.Manager.DeleteMessage(scope, msgID); err != nil {
+				dialog.ShowError(err, s.Win)
+			}
+		},
+		OnCopied: func() {
+			s.State.PushToast("Copied to clipboard", false)
+		},
 		OnAttach: s.pickAndShareAttachment,
 		OnDownload: func(fileID string) {
 			if err := s.Manager.DownloadAttachment(fileID); err != nil {
@@ -609,6 +625,7 @@ func (s *AppShell) bindState() {
 		fyne.Do(func() {
 			// Lock out ONLY the group room ("main"); isolated 1:1 DMs remain unlocked.
 			s.ChatFeed.SetEvictedLockout(evicted && active == "main")
+			s.ChatFeed.SetAttachEnabled(active == "main" && !evicted)
 		})
 	})
 	s.State.IsEvicted.AddListener(refreshLockout)
@@ -684,7 +701,7 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 	case store.TopicMessages:
 		scope, _ := s.State.ActiveSessionID.Get()
 		msgs := s.State.MessagesSnapshot(scope)
-		s.ChatFeed.RefreshMessages(msgs)
+		s.ChatFeed.RefreshMessages(scope, msgs)
 		if last := s.State.LastIncomingMessage(); last != nil && last.ID != "" && last.ID != s.lastNotifiedMsgID {
 			s.lastNotifiedMsgID = last.ID
 			body := last.Text
@@ -820,6 +837,86 @@ func (s *AppShell) openSettings() {
 	})
 }
 
+const maxAttachmentShareBytes = 1 << 30 // 1 GiB
+
+func (s *AppShell) shareAttachmentReader(name string, r fyne.URIReadCloser) {
+	if r == nil {
+		return
+	}
+	mt := mime.TypeByExtension(filepath.Ext(name))
+	if mt == "" {
+		mt = "application/octet-stream"
+	}
+	s.State.PushToast("Preparing "+name+"...", false)
+	go func() {
+		defer r.Close()
+		limited := io.LimitReader(r, maxAttachmentShareBytes+1)
+		data, readErr := io.ReadAll(limited)
+		if readErr != nil {
+			fyne.Do(func() { dialog.ShowError(readErr, s.Win) })
+			return
+		}
+		if int64(len(data)) > maxAttachmentShareBytes {
+			s.State.PushToast(fmt.Sprintf("%s exceeds the 1 GiB attachment limit.", name), true)
+			return
+		}
+		if _, shareErr := s.Manager.ShareAttachment(name, mt, data); shareErr != nil {
+			fyne.Do(func() { dialog.ShowError(shareErr, s.Win) })
+			return
+		}
+		s.State.PushToast(fmt.Sprintf("Shared %s (%s)", name, formatByteSize(int64(len(data)))), false)
+	}()
+}
+
+func (s *AppShell) handleDroppedFiles(_ fyne.Position, uris []fyne.URI) {
+	if len(uris) == 0 {
+		return
+	}
+	inRoom, _ := s.State.InRoom.Get()
+	if !inRoom {
+		return
+	}
+	active, _ := s.State.ActiveSessionID.Get()
+	if active != "main" {
+		s.State.PushToast("File attachments are only supported in the Group Room.", true)
+		return
+	}
+	evicted, _ := s.State.IsEvicted.Get()
+	if evicted {
+		s.State.PushToast("You have been evicted from this burner room.", true)
+		return
+	}
+	s.shareDroppedURIs(uris)
+}
+
+func (s *AppShell) shareDroppedURIs(uris []fyne.URI) {
+	skippedDirs := 0
+	sharedCount := 0
+	for _, uri := range uris {
+		if uri == nil {
+			continue
+		}
+		if canList, err := storage.CanList(uri); err == nil && canList {
+			skippedDirs++
+			continue
+		}
+		r, err := storage.Reader(uri)
+		if err != nil {
+			s.State.PushToast(fmt.Sprintf("Could not read %s: %v", uri.Name(), err), true)
+			continue
+		}
+		sharedCount++
+		s.shareAttachmentReader(uri.Name(), r)
+	}
+	if skippedDirs > 0 {
+		if sharedCount == 0 {
+			s.State.PushToast("Folders cannot be shared directly. Drop individual files instead.", true)
+		} else {
+			s.State.PushToast(fmt.Sprintf("Skipped %d folder(s); sharing %d file(s).", skippedDirs, sharedCount), false)
+		}
+	}
+}
+
 func (s *AppShell) pickAndShareAttachment() {
 	handleChosen := func(r fyne.URIReadCloser, err error) {
 		if err != nil {
@@ -829,25 +926,7 @@ func (s *AppShell) pickAndShareAttachment() {
 		if r == nil {
 			return
 		}
-		name := r.URI().Name()
-		mt := mime.TypeByExtension(filepath.Ext(name))
-		if mt == "" {
-			mt = "application/octet-stream"
-		}
-		s.State.PushToast("Preparing "+name+"...", false)
-		go func() {
-			defer r.Close()
-			data, readErr := io.ReadAll(r)
-			if readErr != nil {
-				fyne.Do(func() { dialog.ShowError(readErr, s.Win) })
-				return
-			}
-			if _, shareErr := s.Manager.ShareAttachment(name, mt, data); shareErr != nil {
-				fyne.Do(func() { dialog.ShowError(shareErr, s.Win) })
-				return
-			}
-			s.State.PushToast(fmt.Sprintf("Shared %s (%s)", name, formatByteSize(int64(len(data)))), false)
-		}()
+		s.shareAttachmentReader(r.URI().Name(), r)
 	}
 
 	if !s.isMobile {
