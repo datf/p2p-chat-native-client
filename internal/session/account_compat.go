@@ -71,6 +71,38 @@ func ResizeAvatarForProtocol(img image.Image) (mime string, data []byte, err err
 	return "", nil, fmt.Errorf("could not compress avatar under %d bytes", MaxAvatarBytes)
 }
 
+// callNodeJSONMethod invokes a v0.0.10+ method on node returning either (T), (T, error), or (error),
+// returning the JSON-marshaled primary result (or nil if none).
+func callNodeJSONMethod(node any, method string, args ...any) (json.RawMessage, error) {
+	if node == nil {
+		return nil, errors.New("no active node")
+	}
+	mv := reflect.ValueOf(node).MethodByName(method)
+	if !mv.IsValid() {
+		return nil, ErrProtocolUpgradeRequired
+	}
+	in := make([]reflect.Value, len(args))
+	for i, a := range args {
+		in[i] = reflect.ValueOf(a)
+	}
+	out := mv.Call(in)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	errType := reflect.TypeOf((*error)(nil)).Elem()
+	last := out[len(out)-1]
+	if last.Type().Implements(errType) {
+		if !last.IsNil() {
+			return nil, last.Interface().(error)
+		}
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(out[0].Interface())
+}
+
 // invokeNodeMethodJSON calls an optional v0.0.10+ method on node via reflection so standalone builds
 // pinned to v0.0.9 compile cleanly while GOWORK builds execute the real protocol method.
 func invokeNodeMethodJSON(node any, method string, args ...any) ([]json.RawMessage, error) {
@@ -130,17 +162,17 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 		if len(in) < 2 || state == nil {
 			return
 		}
+		roomID, _ := in[0].Interface().(string)
 		raw, err := json.Marshal(in[1].Interface())
 		if err != nil {
 			return
 		}
 		var gp struct {
-			Name string `json:"name"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
 		}
 		_ = json.Unmarshal(raw, &gp)
-		if gp.Name != "" {
-			_ = state.ActiveSessionTitle.Set("# " + gp.Name)
-		}
+		state.SetMainRoomProperties(roomID, gp.Name, gp.Description)
 		state.PushToast("Updated room properties", false)
 	})
 
@@ -148,6 +180,7 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 		if len(in) < 2 || state == nil {
 			return
 		}
+		roomID, _ := in[0].Interface().(string)
 		raw, err := json.Marshal(in[1].Interface())
 		if err != nil {
 			return
@@ -162,22 +195,24 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 		if err := json.Unmarshal(raw, &prof); err != nil {
 			return
 		}
-		for _, p := range state.PeersSnapshot() {
-			if p.Address == prof.SessionPub || (prof.MasterPub != "" && p.MasterPub == prof.MasterPub) {
-				if prof.MasterPub != "" {
-					p.MasterPub = prof.MasterPub
-					p.IsClaimed = true
+		transportPub := ""
+		if acct != nil && acct.mgr != nil {
+			if n := acct.mgr.Node(); n != nil {
+				if rt, ok := any(n).(interface{ ResolvePeerTransport(string, string) string }); ok {
+					transportPub = rt.ResolvePeerTransport(roomID, prof.SessionPub)
+					if transportPub == "" && prof.MasterPub != "" {
+						transportPub = rt.ResolvePeerTransport(roomID, prof.MasterPub)
+					}
 				}
-				if prof.DisplayName != "" {
-					p.DisplayName = prof.DisplayName
-				}
-				if prof.MasterPub != "" {
-					p.Status = prof.Status
-					p.AvatarHash = prof.AvatarHash
-				}
-				state.UpsertPeer(p)
 			}
 		}
+		state.SetPeerProfile(store.UserProfileInfo{
+			SessionPub:  prof.SessionPub,
+			MasterPub:   prof.MasterPub,
+			DisplayName: prof.DisplayName,
+			Status:      prof.Status,
+			AvatarHash:  prof.AvatarHash,
+		}, transportPub)
 	})
 
 	bind("OnPairingRequest", func(in []reflect.Value) {

@@ -493,8 +493,11 @@ func (r *callTileRenderer) Refresh() {
 	} else {
 		r.bg.StrokeColor = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
 	}
-	label := p.ShortAddr
-	if p.IsLocal {
+	label := p.DisplayName
+	if label == "" {
+		label = p.ShortAddr
+	}
+	if p.IsLocal && !strings.HasSuffix(label, "'s Screen") {
 		label += " (You)"
 	}
 	r.name.Text = label

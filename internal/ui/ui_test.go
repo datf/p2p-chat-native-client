@@ -430,7 +430,7 @@ func TestComputeDrawnVideoPixelsAndSinglePanePinGuard(t *testing.T) {
 	stage := NewMediaStageView(win, st, false, MediaStageCallbacks{})
 
 	solo := []store.CallParticipant{
-		{PeerAddr: "local-self", ShortAddr: "local", IsLocal: true, IsScreen: true},
+		{PeerAddr: "local-self", ShortAddr: "local", IsLocal: true, HasVideo: true},
 	}
 	stage.RefreshParticipants(solo)
 	stage.TogglePin("local-self")

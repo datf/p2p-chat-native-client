@@ -40,6 +40,32 @@ func (m *Manager) JoinRoomFromLink(raw string) error {
 	return m.initNode(roomID, roomKey, inv, false)
 }
 
+// JoinRoomByCredentials joins a room directly using roomID and bootstrapKey (e.g., claimed member rejoin without an expired invite).
+func (m *Manager) JoinRoomByCredentials(roomID, roomKeyStr string) error {
+	if err := m.ensureIdentity(); err != nil {
+		return err
+	}
+	roomKey, err := cot.ParseRoomKey(roomKeyStr)
+	if err != nil {
+		return err
+	}
+	return m.initNode(roomID, roomKey, nil, false)
+}
+
+// JoinRecentRoom rejoins a RecentRoom, preferring credential rejoin without an expired invite when claimed.
+func (m *Manager) JoinRecentRoom(r store.RecentRoom) error {
+	if m.acct != nil && m.acct.ActiveAccountID() != "" && r.RoomID != "" && r.BootstrapKey != "" {
+		return m.JoinRoomByCredentials(r.RoomID, r.BootstrapKey)
+	}
+	if r.Link != "" {
+		return m.JoinRoomFromLink(r.Link)
+	}
+	if r.RoomID != "" && r.BootstrapKey != "" {
+		return m.JoinRoomByCredentials(r.RoomID, r.BootstrapKey)
+	}
+	return errors.New("recent room has no valid link or credentials")
+}
+
 // LeaveRoom broadcasts a signed LeaveFrame, tears down overlay and call connections,
 // and resets store state back to the Welcome screen.
 func (m *Manager) LeaveRoom() error {

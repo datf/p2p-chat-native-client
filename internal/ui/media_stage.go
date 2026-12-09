@@ -187,7 +187,8 @@ func (v *MediaStageView) LayoutMode() CallLayoutMode {
 // TogglePin pins peerAddr on the Presenter stage, or unpins if already pinned.
 // No-op in single-pane calls (<= 1 participant).
 func (v *MediaStageView) TogglePin(peerAddr string) {
-	if len(v.lastParticipants) <= 1 {
+	tileCount := len(BuildCallTileViews(v.lastParticipants))
+	if tileCount <= 1 {
 		if v.pinnedPeerAddr != "" {
 			v.SetPinnedPeer("")
 		}
@@ -227,10 +228,14 @@ func (v *MediaStageView) RefreshPeerGain(peerAddr string, gain float64) {
 	}
 }
 
-// UpdateTileFrame pushes a decoded video frame directly to peerAddr's tile with coalescing,
-// bypassing structural layout rebuilds.
-func (v *MediaStageView) UpdateTileFrame(peerAddr string, frame image.Image) {
-	if tile, ok := v.tiles[peerAddr]; ok {
+// UpdateTileFrame pushes a decoded video frame directly to tileID's tile with coalescing,
+// bypassing structural layout rebuilds. Accepts "cam:<peer>", "screen:<peer>", or bare "<peer>".
+func (v *MediaStageView) UpdateTileFrame(tileID string, frame image.Image) {
+	if tile, ok := v.tiles[tileID]; ok {
+		tile.SetFrameAsync(frame)
+		return
+	}
+	if tile, ok := v.tiles["cam:"+tileID]; ok {
 		tile.SetFrameAsync(frame)
 	}
 }
@@ -267,20 +272,22 @@ func (v *MediaStageView) syncPinButton() {
 // when participant membership, layout mode, pinned peer, or primary selection changes.
 func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipant) {
 	v.lastParticipants = append(v.lastParticipants[:0], participants...)
-	seen := make(map[string]bool, len(participants))
-	for _, p := range participants {
-		seen[p.PeerAddr] = true
-		tile, ok := v.tiles[p.PeerAddr]
+	tileViews := BuildCallTileViews(participants)
+	seen := make(map[string]bool, len(tileViews))
+	for _, tv := range tileViews {
+		seen[tv.PeerAddr] = true
+		rawPeer := strings.TrimPrefix(strings.TrimPrefix(tv.PeerAddr, "cam:"), "screen:")
+		tile, ok := v.tiles[tv.PeerAddr]
 		if !ok {
-			tile = v.newWiredTile(p)
-			v.tiles[p.PeerAddr] = tile
+			tile = v.newWiredTile(tv)
+			v.tiles[tv.PeerAddr] = tile
 		} else {
-			tile.SetParticipant(p)
+			tile.SetParticipant(tv)
 		}
-		if v.cb.GetPeerGain != nil && !p.IsLocal {
-			tile.SetPeerGain(v.cb.GetPeerGain(p.PeerAddr))
+		if v.cb.GetPeerGain != nil && !tv.IsLocal {
+			tile.SetPeerGain(v.cb.GetPeerGain(rawPeer))
 		}
-		tile.SetPinned(v.pinnedPeerAddr != "" && v.pinnedPeerAddr == p.PeerAddr)
+		tile.SetPinned(v.pinnedPeerAddr != "" && (v.pinnedPeerAddr == tv.PeerAddr || v.pinnedPeerAddr == rawPeer))
 	}
 	for addr := range v.tiles {
 		if !seen[addr] {
@@ -288,20 +295,20 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 			delete(v.tileFitModes, addr)
 		}
 	}
-	if len(participants) <= 1 && v.pinnedPeerAddr != "" {
+	if len(tileViews) <= 1 && v.pinnedPeerAddr != "" {
 		v.pinnedPeerAddr = ""
 		v.syncPinButton()
 	}
-	if v.pinnedPeerAddr != "" && !seen[v.pinnedPeerAddr] {
+	if v.pinnedPeerAddr != "" && !seen[v.pinnedPeerAddr] && !seen["cam:"+v.pinnedPeerAddr] && !seen["screen:"+v.pinnedPeerAddr] {
 		v.pinnedPeerAddr = ""
 		v.syncPinButton()
 	}
 
 	if v.layoutMode == CallLayoutGrid {
-		v.applyGridLayout(participants)
+		v.applyGridLayout(tileViews)
 		return
 	}
-	v.applyPresenterLayout(participants)
+	v.applyPresenterLayout(tileViews)
 }
 
 func (v *MediaStageView) newWiredTile(p store.CallParticipant) *CallTile {
@@ -392,12 +399,13 @@ func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipa
 	v.stageArea.Refresh()
 }
 
-func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
-	tile, ok := v.tiles[peerAddr]
+func (v *MediaStageView) openTileMenu(tileID string, pos fyne.Position) {
+	tile, ok := v.tiles[tileID]
 	if !ok {
 		return
 	}
 	p := tile.participant
+	rawPeer := strings.TrimPrefix(strings.TrimPrefix(p.PeerAddr, "cam:"), "screen:")
 	subtitle := ""
 	var peerInfo *store.PeerInfo
 	if p.IsLocal {
@@ -405,7 +413,7 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 	} else if p.IsScreen {
 		subtitle = "Shared Screen"
 	} else if v.cb.GetPeerInfo != nil {
-		if pi := v.cb.GetPeerInfo(peerAddr); pi != nil {
+		if pi := v.cb.GetPeerInfo(rawPeer); pi != nil {
 			peerInfo = pi
 			if pi.IsDirect {
 				subtitle = "Direct P2P"
@@ -415,17 +423,17 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 		}
 	}
 	var onTogglePin func(string)
-	if len(v.lastParticipants) > 1 {
-		onTogglePin = v.TogglePin
+	if len(BuildCallTileViews(v.lastParticipants)) > 1 {
+		onTogglePin = func(_ string) { v.TogglePin(tileID) }
 	}
 	ShowPeerContextPopUp(v.win, pos, PeerContextMenuTarget{
-		PeerAddr:   p.PeerAddr,
+		PeerAddr:   rawPeer,
 		ShortAddr:  p.ShortAddr,
 		Subtitle:   subtitle,
 		IsLocal:    p.IsLocal,
 		InCallTile: true,
 		HasVideo:   p.HasVideo || p.IsScreen,
-		IsPinned:   v.pinnedPeerAddr == p.PeerAddr,
+		IsPinned:   v.pinnedPeerAddr == tileID,
 		FitMode:    tile.FitMode(),
 		PeerInfo:   peerInfo,
 	}, PeerContextMenuCallbacks{
@@ -434,12 +442,12 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 			if v.cb.OnSetPeerGain != nil {
 				v.cb.OnSetPeerGain(addr, gain)
 			}
-			v.RefreshPeerGain(addr, gain)
+			v.RefreshPeerGain("cam:"+addr, gain)
 		},
 		OnToggleMute: func(addr string) float64 {
 			if v.cb.OnToggleMute != nil {
 				g := v.cb.OnToggleMute(addr)
-				v.RefreshPeerGain(addr, g)
+				v.RefreshPeerGain("cam:"+addr, g)
 				return g
 			}
 			return 1.0
@@ -448,10 +456,10 @@ func (v *MediaStageView) openTileMenu(peerAddr string, pos fyne.Position) {
 			if v.cb.OnResetGain != nil {
 				v.cb.OnResetGain(addr)
 			}
-			v.RefreshPeerGain(addr, 1.0)
+			v.RefreshPeerGain("cam:"+addr, 1.0)
 		},
 		OnTogglePin:   onTogglePin,
-		OnSetFitMode:  v.SetTileFitMode,
+		OnSetFitMode:  func(_ string, mode VideoFitMode) { v.SetTileFitMode(tileID, mode) },
 		OnStartDM:     v.cb.OnStartDM,
 		OnPeerDetails: v.cb.OnPeerDetails,
 		OnEvictPeer:   v.cb.OnEvictPeer,

@@ -20,6 +20,24 @@ func (m *Manager) JoinCall(scopeOrPeer string, isDM bool, opts cot.CallOptions) 
 	return m.JoinCallWithOptions(scopeOrPeer, isDM, opts, true)
 }
 
+func (m *Manager) selfCallAddr(scopeID string, isDM bool) string {
+	m.mu.RLock()
+	node := m.node
+	id := m.id
+	m.mu.RUnlock()
+	if !isDM && node != nil && scopeID != "" {
+		if sc, ok := any(node).(interface{ ChannelSessionAddress(string) string }); ok {
+			if sess := sc.ChannelSessionAddress(scopeID); sess != "" {
+				return sess
+			}
+		}
+	}
+	if id != nil {
+		return id.Address()
+	}
+	return ""
+}
+
 // JoinCallWithOptions activates a scoped secondary WebRTC A/V call with optional local capture.
 func (m *Manager) JoinCallWithOptions(scopeOrPeer string, isDM bool, opts cot.CallOptions, autoCapture bool) error {
 	m.mu.RLock()
@@ -61,22 +79,28 @@ func (m *Manager) JoinCallWithOptions(scopeOrPeer string, isDM bool, opts cot.Ca
 	_ = m.state.CamEnabled.Set(opts.Video)
 	_ = m.state.ScreenEnabled.Set(opts.Screen)
 
+	selfCall := m.selfCallAddr(scopeID, isDM)
 	m.state.ClearCallParticipants()
 	m.state.UpsertCallParticipant(store.CallParticipant{
-		PeerAddr:  id.Address(),
-		ShortAddr: store.ShortAddr(id.Address()),
-		IsLocal:   true,
-		HasAudio:  opts.Audio,
-		HasVideo:  opts.Video,
-		IsScreen:  opts.Screen,
+		PeerAddr:    selfCall,
+		ShortAddr:   store.ShortAddr(selfCall),
+		DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+		IsLocal:     true,
+		HasAudio:    opts.Audio,
+		HasVideo:    opts.Video,
+		IsScreen:    opts.Screen,
 	})
 	for _, p := range node.ActiveCallPeers(scopeID) {
+		if p.Address == selfCall || p.Address == id.Address() {
+			continue
+		}
 		m.state.UpsertCallParticipant(store.CallParticipant{
-			PeerAddr:  p.Address,
-			ShortAddr: store.ShortAddr(p.Address),
-			HasAudio:  p.Audio,
-			HasVideo:  p.Video,
-			IsScreen:  p.Screen,
+			PeerAddr:    p.Address,
+			ShortAddr:   store.ShortAddr(p.Address),
+			DisplayName: m.state.ResolveDisplayName(p.Address, ""),
+			HasAudio:    p.Audio,
+			HasVideo:    p.Video,
+			IsScreen:    p.Screen,
 		})
 	}
 
@@ -146,6 +170,7 @@ func (m *Manager) ToggleScreen() error {
 func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	m.mu.RLock()
 	scopeID := m.activeCallID
+	isDM := m.activeCallDM
 	node := m.node
 	mediaTr := m.mediaTr
 	id := m.id
@@ -153,12 +178,13 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	if scopeID == "" || node == nil || id == nil {
 		return errors.New("not in an active call")
 	}
+	selfCall := m.selfCallAddr(scopeID, isDM)
 
 	// Start screen capture BEFORE flipping ScreenEnabled or broadcasting call options
 	// so cancelling the OS screen picker leaves UI/protocol state cleanly unchanged.
 	prevScreen, _ := m.state.ScreenEnabled.Get()
 	if opts.Screen && !prevScreen {
-		if err := m.startLocalScreenCapture(scopeID, mediaTr, id.Address()); err != nil {
+		if err := m.startLocalScreenCapture(scopeID, mediaTr, selfCall); err != nil {
 			return err
 		}
 		// Guard against the user leaving the call while the OS picker was open.
@@ -181,12 +207,13 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	_ = m.state.CamEnabled.Set(opts.Video)
 	_ = m.state.ScreenEnabled.Set(opts.Screen)
 	m.state.UpsertCallParticipant(store.CallParticipant{
-		PeerAddr:  id.Address(),
-		ShortAddr: store.ShortAddr(id.Address()),
-		IsLocal:   true,
-		HasAudio:  opts.Audio,
-		HasVideo:  opts.Video,
-		IsScreen:  opts.Screen,
+		PeerAddr:    selfCall,
+		ShortAddr:   store.ShortAddr(selfCall),
+		DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+		IsLocal:     true,
+		HasAudio:    opts.Audio,
+		HasVideo:    opts.Video,
+		IsScreen:    opts.Screen,
 	})
 	m.syncLocalCapture(scopeID, opts)
 	return nil
@@ -199,9 +226,15 @@ func (m *Manager) startLocalScreenCapture(scopeID string, mediaTr *cotillartc.Ca
 	var lastFrameAt time.Time
 	return m.med.StartScreenShare(func(img image.Image, encoded []byte) {
 		dur := nextVideoFrameDuration(&lastFrameAt)
-		_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
+		if sw, ok := any(mediaTr).(interface {
+			WriteScreenFrame(string, []byte, time.Duration) error
+		}); ok {
+			_ = sw.WriteScreenFrame(scopeID, encoded, dur)
+		} else {
+			_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
+		}
 		if selfAddr != "" && img != nil {
-			m.state.UpdateCallParticipantFrame(selfAddr, img)
+			m.state.UpdateCallParticipantScreenFrame(selfAddr, img)
 		}
 	})
 }
@@ -209,15 +242,12 @@ func (m *Manager) startLocalScreenCapture(scopeID string, mediaTr *cotillartc.Ca
 func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 	m.mu.RLock()
 	mediaTr := m.mediaTr
-	id := m.id
+	isDM := m.activeCallDM
 	m.mu.RUnlock()
 	if mediaTr == nil {
 		return
 	}
-	selfAddr := ""
-	if id != nil {
-		selfAddr = id.Address()
-	}
+	selfAddr := m.selfCallAddr(scopeID, isDM)
 	if opts.Audio {
 		_ = m.med.StartMic(func(opus []byte, speaking bool) {
 			_ = mediaTr.WriteAudioFrame(scopeID, opus, 20*time.Millisecond)
@@ -234,7 +264,7 @@ func (m *Manager) syncLocalCapture(scopeID string, opts cot.CallOptions) {
 			dur := nextVideoFrameDuration(&lastFrameAt)
 			_ = mediaTr.WriteVideoFrame(scopeID, encoded, dur)
 			if selfAddr != "" && img != nil {
-				m.state.UpdateCallParticipantFrame(selfAddr, img)
+				m.state.UpdateCallParticipantCamFrame(selfAddr, img)
 			}
 		})
 	} else {
@@ -270,21 +300,28 @@ func (m *Manager) handleCallPresence(scopeID string, isDM bool, from string, pay
 	}
 	m.mu.RLock()
 	activeScope := m.activeCallID
+	id := m.id
 	m.mu.RUnlock()
 	if activeScope != scopeID {
+		return
+	}
+	selfCall := m.selfCallAddr(scopeID, isDM)
+	if from == "" || from == selfCall || (id != nil && from == id.Address()) {
 		return
 	}
 	if payload.Action == "leave" {
 		m.state.RemoveCallParticipant(from)
 		m.med.RemovePeerMedia(from)
+		m.med.RemovePeerMedia("screen:" + from)
 		return
 	}
 	m.state.UpsertCallParticipant(store.CallParticipant{
-		PeerAddr:  from,
-		ShortAddr: store.ShortAddr(from),
-		HasAudio:  payload.Audio,
-		HasVideo:  payload.Video,
-		IsScreen:  payload.Screen,
+		PeerAddr:    from,
+		ShortAddr:   store.ShortAddr(from),
+		DisplayName: m.state.ResolveDisplayName(from, ""),
+		HasAudio:    payload.Audio,
+		HasVideo:    payload.Video,
+		IsScreen:    payload.Screen,
 	})
 }
 
@@ -313,6 +350,7 @@ func (m *Manager) handleCallPeerClosed(scopeID, peerAddr string) {
 	}
 	m.state.RemoveCallParticipant(peerAddr)
 	m.med.RemovePeerMedia(peerAddr)
+	m.med.RemovePeerMedia("screen:" + peerAddr)
 }
 
 func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte) {
@@ -359,7 +397,11 @@ func (m *Manager) handleInboundMediaFrame(scopeID, fromPeer, mediaKind string, k
 		m.state.SetCallParticipantSpeaking(fromPeer, speaking)
 	case cotillartc.MediaKindVideo:
 		if img, err := m.med.DecodeVP8ForPeer(fromPeer, plaintext); err == nil && img != nil {
-			m.state.UpdateCallParticipantFrame(fromPeer, img)
+			m.state.UpdateCallParticipantCamFrame(fromPeer, img)
+		}
+	case "screen":
+		if img, err := m.med.DecodeVP8ForPeer("screen:"+fromPeer, plaintext); err == nil && img != nil {
+			m.state.UpdateCallParticipantScreenFrame(fromPeer, img)
 		}
 	}
 }

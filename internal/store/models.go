@@ -34,9 +34,20 @@ const (
 	TopicVaultLock      ChangeTopic = "vault_lock"
 )
 
+// UserProfileInfo stores a peer's resolved profile metadata in the centralized AppState cache.
+type UserProfileInfo struct {
+	SessionPub  string
+	MasterPub   string
+	DisplayName string
+	Status      string
+	AvatarHash  string
+	Fingerprint string
+}
+
 // PeerInfo tracks an overlay/room peer's state for the sidebar and context menu.
 type PeerInfo struct {
 	Address      string
+	TransportPub string
 	ShortAddr    string
 	IsDirect     bool
 	InvitedBy    string
@@ -63,6 +74,7 @@ type ChatSession struct {
 	RoomID           string
 	RoomKey          string
 	PeerAddr         string
+	PeerMasterPub    string
 	UnreadCount      int
 	GroupType        string
 	Description      string
@@ -76,8 +88,9 @@ type MessageItem struct {
 	ID             string
 	ScopeID        string
 	Kind           MessageKind
-	Author         string
-	ShortAuthor    string
+	Author          string
+	AuthorMasterPub string
+	ShortAuthor     string
 	Text           string
 	Timestamp      time.Time
 	Edited         bool
@@ -104,6 +117,7 @@ type MessageItem struct {
 type CallParticipant struct {
 	PeerAddr        string
 	ShortAddr       string
+	DisplayName     string
 	IsLocal         bool
 	HasAudio        bool
 	HasVideo        bool
@@ -111,6 +125,8 @@ type CallParticipant struct {
 	IsSpeaking      bool
 	ScreenStartedAt int64 // UnixMilli when IsScreen transitioned false->true (FIFO tie-breaker)
 	Frame           image.Image
+	CamFrame        image.Image
+	ScreenFrame     image.Image
 }
 
 // ReceivedCallFrame captures a decrypted SFrame media frame for test/telemetry inspection.
@@ -126,10 +142,11 @@ type ReceivedCallFrame struct {
 
 // RecentRoom stores a rejoinable room link in app preferences.
 type RecentRoom struct {
-	RoomID   string `json:"room_id"`
-	Name     string `json:"name"`
-	Link     string `json:"link"`
-	JoinedAt int64  `json:"joined_at"`
+	RoomID       string `json:"room_id"`
+	BootstrapKey string `json:"bootstrap_key,omitempty"`
+	Name         string `json:"name"`
+	Link         string `json:"link"`
+	JoinedAt     int64  `json:"joined_at"`
 }
 
 // PendingDMInvite holds an incoming 1:1 DM invite awaiting user confirmation.

@@ -57,6 +57,7 @@ type ChatFeedView struct {
 	PeerBadge   *widget.Label
 
 	win              fyne.Window
+	state            *store.AppState
 	mobile           bool
 	locked           bool
 	attachAllowed    bool
@@ -76,6 +77,7 @@ type ChatFeedView struct {
 func NewChatFeedView(win fyne.Window, state *store.AppState, mobile bool, cb ChatFeedCallbacks) *ChatFeedView {
 	v := &ChatFeedView{
 		win:           win,
+		state:         state,
 		mobile:        mobile,
 		attachAllowed: true,
 		cb:            cb,
@@ -264,6 +266,9 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		row.boundEditMsgID = ""
 	case store.MessageAttachment:
 		author := m.ShortAuthor
+		if v.state != nil && m.Author != "" {
+			author = v.state.ResolveDisplayName(m.Author, m.AuthorMasterPub)
+		}
 		if m.IsSelf {
 			author += " (You)"
 		}
@@ -336,6 +341,9 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		}
 	default:
 		author := m.ShortAuthor
+		if v.state != nil && m.Author != "" {
+			author = v.state.ResolveDisplayName(m.Author, m.AuthorMasterPub)
+		}
 		if m.IsSelf {
 			author += " (You)"
 		}

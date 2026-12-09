@@ -21,19 +21,38 @@ func (m *Manager) StartDM(peerAddr string) error {
 func (m *Manager) StartDMWithDetails(peerAddr string) (*cot.DirectInvite, *cot.InvitePayload, error) {
 	m.mu.RLock()
 	node := m.node
+	roomID := m.roomID
 	m.mu.RUnlock()
 	if node == nil {
 		return nil, nil, errors.New("not connected to a room")
 	}
-	inv, payload, err := node.SendDirectInvite(peerAddr, "dm", "Direct Message")
+	targetTransport := peerAddr
+	peerMasterPub := ""
+	for _, p := range m.state.PeersSnapshot() {
+		if p.Address == peerAddr || p.TransportPub == peerAddr || (p.MasterPub != "" && p.MasterPub == peerAddr) {
+			if p.TransportPub != "" {
+				targetTransport = p.TransportPub
+			}
+			if p.MasterPub != "" {
+				peerMasterPub = p.MasterPub
+			}
+			break
+		}
+	}
+	if rt, ok := any(node).(interface{ ResolvePeerTransport(string, string) string }); ok {
+		if resolved := rt.ResolvePeerTransport(roomID, targetTransport); resolved != "" {
+			targetTransport = resolved
+		}
+	}
+	inv, payload, err := node.SendDirectInvite(targetTransport, "dm", "Direct Message")
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := m.registerDM(peerAddr, payload.RoomID, payload.RoomKey); err != nil {
+	if err := m.registerDMWithMaster(targetTransport, peerMasterPub, payload.RoomID, payload.RoomKey); err != nil {
 		return nil, nil, err
 	}
-	m.state.SelectSession(peerAddr)
-	m.state.PushToast("DM invitation sent to "+store.ShortAddr(peerAddr), false)
+	m.state.SelectSession(targetTransport)
+	m.state.PushToast("DM invitation sent to "+m.state.ResolveDisplayName(targetTransport, peerMasterPub), false)
 	return inv, payload, nil
 }
 
@@ -56,7 +75,8 @@ func (m *Manager) RespondDM(inviteID string, accept bool) error {
 		return err
 	}
 	if accept && entry.Payload != nil {
-		if err := m.registerDM(entry.Invite.FromSignPub, entry.Payload.RoomID, entry.Payload.RoomKey); err != nil {
+		peerMasterPub := extractInviteSenderMaster(entry.Payload)
+		if err := m.registerDMWithMaster(entry.Invite.FromSignPub, peerMasterPub, entry.Payload.RoomID, entry.Payload.RoomKey); err != nil {
 			return err
 		}
 		m.state.SelectSession(entry.Invite.FromSignPub)
@@ -280,11 +300,31 @@ func (m *Manager) CloseDM(peerAddr string) {
 
 	if ok && node != nil {
 		node.UnregisterDMScope(entry.RoomID)
+		_, _ = callNodeJSONMethod(node, "RemoveSyncedDM", entry.RoomID)
 	}
 	m.state.CloseDMSession(peerAddr)
 }
 
+func extractInviteSenderMaster(payload *cot.InvitePayload) string {
+	if payload == nil {
+		return ""
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		SenderMasterPub string `json:"sender_master_pub"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	return meta.SenderMasterPub
+}
+
 func (m *Manager) registerDM(peerAddr, roomID, roomKeyStr string) error {
+	return m.registerDMWithMaster(peerAddr, "", roomID, roomKeyStr)
+}
+
+func (m *Manager) registerDMWithMaster(peerAddr, peerMasterPub, roomID, roomKeyStr string) error {
 	rk, err := cot.ParseRoomKey(roomKeyStr)
 	if err != nil {
 		return err
@@ -301,11 +341,27 @@ func (m *Manager) registerDM(peerAddr, roomID, roomKeyStr string) error {
 	m.mu.Unlock()
 
 	if node != nil {
-		if err := node.RegisterDMScope(roomID, peerAddr, rk); err != nil {
+		if peerMasterPub != "" {
+			if rm, ok := any(node).(interface {
+				RegisterDMScopeWithMaster(string, string, string, cot.RoomKey) error
+			}); ok {
+				if err := rm.RegisterDMScopeWithMaster(roomID, peerAddr, peerMasterPub, rk); err != nil {
+					return err
+				}
+			} else if err := node.RegisterDMScope(roomID, peerAddr, rk); err != nil {
+				return err
+			}
+		} else if err := node.RegisterDMScope(roomID, peerAddr, rk); err != nil {
 			return err
 		}
 	}
 	m.state.EnsureDMSession(peerAddr, roomID, roomKeyStr)
+	if peerMasterPub != "" {
+		m.state.SetPeerProfile(store.UserProfileInfo{
+			SessionPub: peerAddr,
+			MasterPub:  peerMasterPub,
+		}, peerAddr)
+	}
 	return nil
 }
 

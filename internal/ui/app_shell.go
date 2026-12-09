@@ -422,6 +422,11 @@ func (s *AppShell) buildViews() {
 		},
 		s.openSettings,
 	)
+	s.Welcome.SetOnJoinRecentRoom(func(r store.RecentRoom) {
+		if err := s.Manager.JoinRecentRoom(r); err != nil {
+			dialog.ShowError(err, s.Win)
+		}
+	})
 
 	s.Sidebar = NewSidebarView(s.Win, s.State, SidebarCallbacks{
 		OnSelectSession: func(id string) { s.State.SelectSession(id) },
@@ -762,7 +767,7 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 			if last.Kind == store.MessageAttachment {
 				body = "Shared file: " + last.FileName
 			}
-			s.notify("Message from "+last.ShortAuthor, body)
+			s.notify("Message from "+s.State.ResolveDisplayName(last.Author, last.AuthorMasterPub), body)
 		}
 	case store.TopicPeers:
 		s.Sidebar.RefreshPeers(s.State.PeersSnapshot())
@@ -773,7 +778,7 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 		s.saveRecentRooms()
 	case store.TopicDMInvite:
 		if inv := s.State.PendingDMInviteSnapshot(); inv != nil && inv.Invite != nil {
-			s.notify("1:1 DM Invite", "Direct message invite from "+store.ShortAddr(inv.From))
+			s.notify("1:1 DM Invite", "Direct message invite from "+s.State.ResolveDisplayName(inv.From, ""))
 			if s.suppressModalDialogs {
 				return
 			}

@@ -22,9 +22,15 @@ type WelcomeView struct {
 	JoinBtn      *widget.Button
 	ImportBtn    *widget.Button
 	SettingsBtn  *widget.Button
-	RecentList   *widget.List
-	recent       []store.RecentRoom
-	onJoinRecent func(link string)
+	RecentList       *widget.List
+	recent           []store.RecentRoom
+	onJoinRecent     func(link string)
+	onJoinRecentRoom func(r store.RecentRoom)
+}
+
+// SetOnJoinRecentRoom registers a handler invoked when the user clicks a Recent Space entry.
+func (v *WelcomeView) SetOnJoinRecentRoom(fn func(r store.RecentRoom)) {
+	v.onJoinRecentRoom = fn
 }
 
 // NewWelcomeView builds the Welcome screen bound to state and callbacks.
@@ -98,8 +104,12 @@ func NewWelcomeView(
 	)
 	v.RecentList.OnSelected = func(id widget.ListItemID) {
 		v.RecentList.UnselectAll()
-		if id >= 0 && id < len(v.recent) && v.onJoinRecent != nil {
-			v.onJoinRecent(v.recent[id].Link)
+		if id >= 0 && id < len(v.recent) {
+			if v.onJoinRecentRoom != nil {
+				v.onJoinRecentRoom(v.recent[id])
+			} else if v.onJoinRecent != nil {
+				v.onJoinRecent(v.recent[id].Link)
+			}
 		}
 	}
 

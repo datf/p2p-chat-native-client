@@ -28,6 +28,50 @@ const (
 	maxStripTileW  float32 = 220
 )
 
+// CallTileView projects a CallParticipant into one or two visual stage tiles:
+// always "cam:<peer>" (webcam or avatar fallback) plus a separate "screen:<peer>" tile when IsScreen is true.
+type CallTileView struct {
+	ID          string // "cam:<peer>" or "screen:<peer>"
+	Participant store.CallParticipant
+}
+
+// BuildCallTileViews expands participants into separate cam and screen tile views.
+func BuildCallTileViews(participants []store.CallParticipant) []store.CallParticipant {
+	out := make([]store.CallParticipant, 0, len(participants)*2)
+	for _, p := range participants {
+		name := p.DisplayName
+		if name == "" {
+			name = p.ShortAddr
+		}
+		camFrame := p.CamFrame
+		if camFrame == nil && !p.IsScreen {
+			camFrame = p.Frame
+		}
+		camTile := p
+		camTile.PeerAddr = "cam:" + p.PeerAddr
+		camTile.DisplayName = name
+		camTile.IsScreen = false
+		camTile.ScreenStartedAt = 0
+		camTile.Frame = camFrame
+		camTile.CamFrame = camFrame
+		camTile.ScreenFrame = nil
+		out = append(out, camTile)
+
+		if p.IsScreen {
+			scrTile := p
+			scrTile.PeerAddr = "screen:" + p.PeerAddr
+			scrTile.DisplayName = name + "'s Screen"
+			scrTile.HasVideo = true
+			scrTile.IsScreen = true
+			scrTile.Frame = p.ScreenFrame
+			scrTile.CamFrame = nil
+			scrTile.ScreenFrame = p.ScreenFrame
+			out = append(out, scrTile)
+		}
+	}
+	return out
+}
+
 // StageSelection describes the ordered participants for Presenter mode.
 type StageSelection struct {
 	Primary      *store.CallParticipant

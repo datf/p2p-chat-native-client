@@ -41,6 +41,9 @@ type AppState struct {
 	sessions            []ChatSession
 	messages            map[string][]MessageItem
 	peers               map[string]PeerInfo
+	profiles            map[string]UserProfileInfo
+	selfDisplayName     string
+	selfSessionAddr     string
 	callParticipants    map[string]CallParticipant
 	lastSpeakerAddr     string
 	recentRooms         []RecentRoom
@@ -78,6 +81,7 @@ func NewAppState() *AppState {
 		ScreenEnabled:      binding.NewBool(),
 		messages:           make(map[string][]MessageItem),
 		peers:              make(map[string]PeerInfo),
+		profiles:           make(map[string]UserProfileInfo),
 		callParticipants:   make(map[string]CallParticipant),
 	}
 	_ = s.StatusText.Set("Disconnected")
@@ -132,6 +136,200 @@ func (s *AppState) notify(topic ChangeTopic) {
 func (s *AppState) SetIdentity(addr string) {
 	_ = s.SelfAddress.Set(addr)
 	_ = s.SelfShort.Set(ShortAddr(addr))
+}
+
+// SetSelfProfile updates the local user's display name and optional per-room session address.
+func (s *AppState) SetSelfProfile(displayName, sessionAddr string) {
+	s.mu.Lock()
+	if displayName != "" {
+		s.selfDisplayName = displayName
+	}
+	if sessionAddr != "" {
+		s.selfSessionAddr = sessionAddr
+	}
+	if s.selfDisplayName != "" {
+		if sessionAddr != "" {
+			s.profiles[sessionAddr] = UserProfileInfo{SessionPub: sessionAddr, DisplayName: s.selfDisplayName}
+		}
+		if selfAddr, _ := s.SelfAddress.Get(); selfAddr != "" {
+			s.profiles[selfAddr] = UserProfileInfo{SessionPub: selfAddr, DisplayName: s.selfDisplayName}
+		}
+	}
+	for k, cp := range s.callParticipants {
+		if cp.IsLocal && s.selfDisplayName != "" {
+			cp.DisplayName = s.selfDisplayName
+			s.callParticipants[k] = cp
+		}
+	}
+	s.mu.Unlock()
+	s.notify(TopicMessages)
+	s.notify(TopicCallPeers)
+}
+
+// SetPeerProfile records a verified peer profile in the centralized cache and backfills peers, calls, and DM titles.
+func (s *AppState) SetPeerProfile(prof UserProfileInfo, transportPub string) {
+	if prof.SessionPub == "" && prof.MasterPub == "" && transportPub == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.profiles == nil {
+		s.profiles = make(map[string]UserProfileInfo)
+	}
+	indexKeys := []string{prof.SessionPub, prof.MasterPub, transportPub}
+	for _, k := range indexKeys {
+		if k == "" {
+			continue
+		}
+		existing := s.profiles[k]
+		merged := existing
+		if prof.SessionPub != "" {
+			merged.SessionPub = prof.SessionPub
+		}
+		if prof.MasterPub != "" {
+			merged.MasterPub = prof.MasterPub
+		}
+		if prof.DisplayName != "" {
+			merged.DisplayName = prof.DisplayName
+		}
+		if prof.Status != "" {
+			merged.Status = prof.Status
+		}
+		if prof.AvatarHash != "" {
+			merged.AvatarHash = prof.AvatarHash
+		}
+		if prof.Fingerprint != "" {
+			merged.Fingerprint = prof.Fingerprint
+		}
+		s.profiles[k] = merged
+	}
+	// Backfill room peers.
+	for addr, p := range s.peers {
+		if addr == prof.SessionPub || (transportPub != "" && (addr == transportPub || p.TransportPub == transportPub)) ||
+			(prof.MasterPub != "" && p.MasterPub == prof.MasterPub) {
+			if prof.DisplayName != "" {
+				p.DisplayName = prof.DisplayName
+			}
+			if prof.MasterPub != "" {
+				p.MasterPub = prof.MasterPub
+				p.IsClaimed = true
+			}
+			if prof.Status != "" {
+				p.Status = prof.Status
+			}
+			if prof.AvatarHash != "" {
+				p.AvatarHash = prof.AvatarHash
+			}
+			if prof.Fingerprint != "" {
+				p.Fingerprint = prof.Fingerprint
+			}
+			s.peers[addr] = p
+		}
+	}
+	// Backfill call participants.
+	for addr, cp := range s.callParticipants {
+		if addr == prof.SessionPub || (transportPub != "" && addr == transportPub) || (prof.MasterPub != "" && addr == prof.MasterPub) {
+			if prof.DisplayName != "" {
+				cp.DisplayName = prof.DisplayName
+				s.callParticipants[addr] = cp
+			}
+		}
+	}
+	// Backfill DM session names.
+	activeID, _ := s.ActiveSessionID.Get()
+	var updatedActiveTitle string
+	for i := range s.sessions {
+		if !s.sessions[i].IsDM {
+			continue
+		}
+		dm := &s.sessions[i]
+		if dm.PeerAddr == prof.SessionPub || (transportPub != "" && dm.PeerAddr == transportPub) ||
+			(prof.MasterPub != "" && (dm.PeerMasterPub == prof.MasterPub || dm.PeerAddr == prof.MasterPub)) {
+			if prof.MasterPub != "" && dm.PeerMasterPub == "" {
+				dm.PeerMasterPub = prof.MasterPub
+			}
+			if prof.DisplayName != "" {
+				dm.Name = "DM: " + prof.DisplayName
+				if dm.ID == activeID {
+					updatedActiveTitle = "@ " + prof.DisplayName
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	if updatedActiveTitle != "" {
+		_ = s.ActiveSessionTitle.Set(updatedActiveTitle)
+	}
+	s.notify(TopicPeers)
+	s.notify(TopicMessages)
+	s.notify(TopicCallPeers)
+	s.notify(TopicSessions)
+}
+
+func (s *AppState) resolveDisplayNameLocked(addr, masterPub string) string {
+	if masterPub != "" {
+		if pr, ok := s.profiles[masterPub]; ok && pr.DisplayName != "" {
+			return pr.DisplayName
+		}
+	}
+	if addr != "" {
+		if pr, ok := s.profiles[addr]; ok && pr.DisplayName != "" {
+			return pr.DisplayName
+		}
+		if p, ok := s.peers[addr]; ok && p.DisplayName != "" {
+			return p.DisplayName
+		}
+		if s.selfDisplayName != "" {
+			selfAddr, _ := s.SelfAddress.Get()
+			if addr == selfAddr || (s.selfSessionAddr != "" && addr == s.selfSessionAddr) {
+				return s.selfDisplayName
+			}
+		}
+	}
+	return ShortAddr(addr)
+}
+
+// ResolveDisplayName returns the human-readable profile name for addr/masterPub, falling back to ShortAddr.
+func (s *AppState) ResolveDisplayName(addr, masterPub string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveDisplayNameLocked(addr, masterPub)
+}
+
+// SetMainRoomProperties updates the primary room's display name and description across sessions, header, and recent rooms.
+func (s *AppState) SetMainRoomProperties(roomID, name, description string) {
+	s.mu.Lock()
+	displayName := name
+	if displayName == "" && roomID != "" {
+		displayName = ShortAddr(roomID)
+	}
+	if len(s.sessions) > 0 && !s.sessions[0].IsDM {
+		if roomID == "" || s.sessions[0].RoomID == roomID {
+			if displayName != "" {
+				s.sessions[0].Name = displayName
+			}
+			s.sessions[0].Description = description
+		}
+	}
+	updatedRecent := false
+	if roomID != "" && name != "" {
+		for i := range s.recentRooms {
+			if s.recentRooms[i].RoomID == roomID {
+				s.recentRooms[i].Name = name
+				updatedRecent = true
+				break
+			}
+		}
+	}
+	activeID, _ := s.ActiveSessionID.Get()
+	s.mu.Unlock()
+
+	if activeID == "main" && displayName != "" {
+		_ = s.ActiveSessionTitle.Set("# " + displayName)
+	}
+	s.notify(TopicSessions)
+	if updatedRecent {
+		s.notify(TopicRecentRooms)
+	}
 }
 
 // StartRoom resets room-scoped collections and enters the active room state.
@@ -232,7 +430,7 @@ func (s *AppState) EnsureDMSession(peerAddr, roomID, roomKey string) ChatSession
 	}
 	sess := ChatSession{
 		ID:       peerAddr,
-		Name:     "DM: " + ShortAddr(peerAddr),
+		Name:     "DM: " + s.resolveDisplayNameLocked(peerAddr, ""),
 		IsDM:     true,
 		RoomID:   roomID,
 		RoomKey:  roomKey,
@@ -289,7 +487,9 @@ func (s *AppState) SelectSession(sessionID string) {
 		if s.sessions[i].ID == sessionID {
 			s.sessions[i].UnreadCount = 0
 			if s.sessions[i].IsDM {
-				title = "@ " + ShortAddr(s.sessions[i].PeerAddr)
+				title = "@ " + s.resolveDisplayNameLocked(s.sessions[i].PeerAddr, s.sessions[i].PeerMasterPub)
+			} else if s.sessions[i].Name != "" && s.sessions[i].Name != "Group Room" {
+				title = "# " + s.sessions[i].Name
 			} else if s.sessions[i].RoomID != "" {
 				title = "# " + ShortAddr(s.sessions[i].RoomID)
 			}
@@ -501,7 +701,7 @@ func (s *AppState) LastIncomingMessage() *MessageItem {
 	return &cp
 }
 
-// UpsertPeer inserts or updates a peer in the room roster.
+// UpsertPeer inserts or updates a peer in the room roster without clobbering known profile fields.
 func (s *AppState) UpsertPeer(p PeerInfo) {
 	if p.Address == "" {
 		return
@@ -515,13 +715,118 @@ func (s *AppState) UpsertPeer(p PeerInfo) {
 		if p.InvitedBy == "" {
 			p.InvitedBy = existing.InvitedBy
 		}
+		if p.TransportPub == "" {
+			p.TransportPub = existing.TransportPub
+		}
+		if p.DisplayName == "" {
+			p.DisplayName = existing.DisplayName
+		}
+		if p.MasterPub == "" {
+			p.MasterPub = existing.MasterPub
+		}
+		if !p.IsClaimed {
+			p.IsClaimed = existing.IsClaimed
+		}
+		if p.Status == "" {
+			p.Status = existing.Status
+		}
+		if p.AvatarHash == "" {
+			p.AvatarHash = existing.AvatarHash
+		}
+		if p.Fingerprint == "" {
+			p.Fingerprint = existing.Fingerprint
+		}
 		p.InCall = existing.InCall || p.InCall
 		p.HasAudio = existing.HasAudio
 		p.HasVideo = existing.HasVideo
 		p.IsScreen = existing.IsScreen
 		p.IsSpeaking = existing.IsSpeaking
 	}
+	s.hydratePeerFromProfilesLocked(&p)
 	s.peers[p.Address] = p
+	count := len(s.peers)
+	s.mu.Unlock()
+
+	_ = s.PeerCount.Set(count)
+	s.notify(TopicPeers)
+}
+
+func (s *AppState) hydratePeerFromProfilesLocked(p *PeerInfo) {
+	if p == nil || s.profiles == nil {
+		return
+	}
+	for _, key := range []string{p.MasterPub, p.Address, p.TransportPub} {
+		if key == "" {
+			continue
+		}
+		if pr, ok := s.profiles[key]; ok {
+			if p.DisplayName == "" && pr.DisplayName != "" {
+				p.DisplayName = pr.DisplayName
+			}
+			if p.MasterPub == "" && pr.MasterPub != "" {
+				p.MasterPub = pr.MasterPub
+				p.IsClaimed = true
+			}
+			if p.Status == "" && pr.Status != "" {
+				p.Status = pr.Status
+			}
+			if p.AvatarHash == "" && pr.AvatarHash != "" {
+				p.AvatarHash = pr.AvatarHash
+			}
+			if p.Fingerprint == "" && pr.Fingerprint != "" {
+				p.Fingerprint = pr.Fingerprint
+			}
+		}
+	}
+}
+
+// SyncPeers atomically replaces the room roster from the canonical channel member list,
+// preserving existing call/profile metadata and pruning departed or rotated peers.
+func (s *AppState) SyncPeers(members []PeerInfo) {
+	s.mu.Lock()
+	next := make(map[string]PeerInfo, len(members))
+	for _, p := range members {
+		if p.Address == "" {
+			continue
+		}
+		if p.ShortAddr == "" {
+			p.ShortAddr = ShortAddr(p.Address)
+		}
+		if existing, ok := s.peers[p.Address]; ok {
+			if p.InvitedBy == "" {
+				p.InvitedBy = existing.InvitedBy
+			}
+			if p.TransportPub == "" {
+				p.TransportPub = existing.TransportPub
+			}
+			if p.DisplayName == "" {
+				p.DisplayName = existing.DisplayName
+			}
+			if p.MasterPub == "" {
+				p.MasterPub = existing.MasterPub
+			}
+			if !p.IsClaimed {
+				p.IsClaimed = existing.IsClaimed
+			}
+			if p.Status == "" {
+				p.Status = existing.Status
+			}
+			if p.AvatarHash == "" {
+				p.AvatarHash = existing.AvatarHash
+			}
+			if p.Fingerprint == "" {
+				p.Fingerprint = existing.Fingerprint
+			}
+			p.InCall = existing.InCall || p.InCall
+			p.HasAudio = existing.HasAudio
+			p.HasVideo = existing.HasVideo
+			p.IsScreen = existing.IsScreen
+			p.IsSpeaking = existing.IsSpeaking
+		}
+		s.hydratePeerFromProfilesLocked(&p)
+		next[p.Address] = p
+	}
+	s.peers = next
 	count := len(s.peers)
 	s.mu.Unlock()
 
@@ -590,42 +895,66 @@ func (s *AppState) UpsertCallParticipant(p CallParticipant) {
 	}
 	s.mu.Lock()
 	existing, ok := s.callParticipants[p.PeerAddr]
-	if !p.HasVideo && !p.IsScreen {
-		p.Frame = nil
-	} else if ok && p.Frame == nil {
-		p.Frame = existing.Frame
+	if p.DisplayName == "" {
+		if ok && existing.DisplayName != "" {
+			p.DisplayName = existing.DisplayName
+		} else {
+			name := s.resolveDisplayNameLocked(p.PeerAddr, "")
+			if name != ShortAddr(p.PeerAddr) {
+				p.DisplayName = name
+			}
+		}
 	}
-	if p.IsScreen {
+	if !p.HasVideo {
+		p.CamFrame = nil
+		p.Frame = nil
+	} else if ok {
+		if p.CamFrame == nil {
+			p.CamFrame = existing.CamFrame
+		}
+		if p.CamFrame == nil && existing.Frame != nil {
+			p.CamFrame = existing.Frame
+		}
+		p.Frame = p.CamFrame
+	}
+	if !p.IsScreen {
+		p.ScreenFrame = nil
+		p.ScreenStartedAt = 0
+	} else {
+		if ok && p.ScreenFrame == nil {
+			p.ScreenFrame = existing.ScreenFrame
+		}
 		if ok && existing.IsScreen && existing.ScreenStartedAt > 0 {
 			p.ScreenStartedAt = existing.ScreenStartedAt
 		} else if p.ScreenStartedAt == 0 {
 			p.ScreenStartedAt = time.Now().UnixMilli()
 		}
-	} else {
-		p.ScreenStartedAt = 0
 	}
 	s.callParticipants[p.PeerAddr] = p
 	s.mu.Unlock()
 	s.notify(TopicCallPeers)
 }
 
-// UpdateCallParticipantFrame sets the latest decoded video frame for a call peer.
-// Subsequent frames for an already-visible video participant bypass TopicCallPeers
-// and dispatch directly to lightweight video frame subscribers.
+// UpdateCallParticipantFrame updates the webcam frame for a call peer (alias for UpdateCallParticipantCamFrame).
 func (s *AppState) UpdateCallParticipantFrame(peerAddr string, frame image.Image) {
+	s.UpdateCallParticipantCamFrame(peerAddr, frame)
+}
+
+// UpdateCallParticipantCamFrame sets the latest decoded webcam frame for peerAddr.
+func (s *AppState) UpdateCallParticipantCamFrame(peerAddr string, frame image.Image) {
 	s.mu.Lock()
 	p, ok := s.callParticipants[peerAddr]
 	structural := false
 	if !ok {
 		p = CallParticipant{PeerAddr: peerAddr, ShortAddr: ShortAddr(peerAddr)}
 		structural = true
-	} else if !p.HasVideo && !p.IsScreen {
-		// Drop late-arriving video frames after the peer signaled camera/screen off.
+	} else if !p.HasVideo {
 		s.mu.Unlock()
 		return
 	}
+	p.CamFrame = frame
 	p.Frame = frame
-	if frame != nil && !p.IsScreen && !p.HasVideo {
+	if frame != nil && !p.HasVideo {
 		p.HasVideo = true
 		structural = true
 	}
@@ -636,6 +965,35 @@ func (s *AppState) UpdateCallParticipantFrame(peerAddr string, frame image.Image
 		return
 	}
 	s.notifyVideoFrame(peerAddr, frame)
+}
+
+// UpdateCallParticipantScreenFrame sets the latest decoded screen-share frame for peerAddr.
+func (s *AppState) UpdateCallParticipantScreenFrame(peerAddr string, frame image.Image) {
+	s.mu.Lock()
+	p, ok := s.callParticipants[peerAddr]
+	structural := false
+	if !ok {
+		p = CallParticipant{PeerAddr: peerAddr, ShortAddr: ShortAddr(peerAddr)}
+		structural = true
+	} else if !p.IsScreen {
+		s.mu.Unlock()
+		return
+	}
+	p.ScreenFrame = frame
+	if frame != nil && !p.IsScreen {
+		p.IsScreen = true
+		if p.ScreenStartedAt == 0 {
+			p.ScreenStartedAt = time.Now().UnixMilli()
+		}
+		structural = true
+	}
+	s.callParticipants[peerAddr] = p
+	s.mu.Unlock()
+	if structural {
+		s.notify(TopicCallPeers)
+		return
+	}
+	s.notifyVideoFrame("screen:"+peerAddr, frame)
 }
 
 // SetCallParticipantSpeaking toggles the speaking ring for a peer.
@@ -723,9 +1081,25 @@ func (s *AppState) SetRecentRooms(rooms []RecentRoom) {
 	s.notify(TopicRecentRooms)
 }
 
-// AddRecentRoom prepends a room to the capped recent-rooms history (max 8).
+// AddRecentRoom prepends a room to the capped recent-rooms history (max 8),
+// preserving any previously known human-readable room name or bootstrap key.
 func (s *AppState) AddRecentRoom(r RecentRoom) []RecentRoom {
 	s.mu.Lock()
+	shortID := ShortAddr(r.RoomID)
+	for _, existing := range s.recentRooms {
+		if existing.RoomID == r.RoomID {
+			if (r.Name == "" || r.Name == shortID) && existing.Name != "" && existing.Name != shortID {
+				r.Name = existing.Name
+			}
+			if r.BootstrapKey == "" && existing.BootstrapKey != "" {
+				r.BootstrapKey = existing.BootstrapKey
+			}
+			break
+		}
+	}
+	if r.Name == "" {
+		r.Name = shortID
+	}
 	out := make([]RecentRoom, 0, 8)
 	out = append(out, r)
 	for _, existing := range s.recentRooms {

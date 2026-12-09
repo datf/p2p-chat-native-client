@@ -324,6 +324,11 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 
 	hooks := mediaTr.AttachNode(nil, m.buildHooks())
 	node = cot.NewNode(id, roomID, roomKey, cfg, tr, hooks)
+	if sr, ok := any(mediaTr).(interface{ SetSelfResolver(func(string) string) }); ok {
+		if sc, ok := any(node).(interface{ ChannelSessionAddress(string) string }); ok {
+			sr.SetSelfResolver(sc.ChannelSessionAddress)
+		}
+	}
 	if invite != nil {
 		node.SetChannelInvite(invite)
 	}
@@ -368,12 +373,16 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 	} else if invite != nil {
 		hash = BuildInviteHash(roomID, roomKey.String(), invite)
 	}
+	if sc, ok := any(node).(interface{ ChannelSessionAddress(string) string }); ok {
+		m.state.SetSelfProfile("", sc.ChannelSessionAddress(roomID))
+	}
 	m.state.StartRoom(roomID, roomKey.String(), hash, isCreator, int(node.CurrentEpoch()))
 	m.state.AddRecentRoom(store.RecentRoom{
-		RoomID:   roomID,
-		Name:     store.ShortAddr(roomID),
-		Link:     hash,
-		JoinedAt: time.Now().UnixMilli(),
+		RoomID:       roomID,
+		BootstrapKey: roomKey.String(),
+		Name:         store.ShortAddr(roomID),
+		Link:         hash,
+		JoinedAt:     time.Now().UnixMilli(),
 	})
 
 	go func() {
@@ -443,6 +452,7 @@ func (m *Manager) buildHooks() cot.Hooks {
 	}
 	setOptionalHook(&hooks, "OnMessageEdit", m.handleRoomMessageEdit)
 	setOptionalHook(&hooks, "OnMessageDelete", m.handleRoomMessageDelete)
+	setOptionalHook(&hooks, "OnChannelMembersChanged", m.handleChannelMembersChanged)
 	attachAccountHooks(&hooks, m.state, m.acct)
 	return hooks
 }
@@ -483,17 +493,21 @@ func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {
 	if id := m.Identity(); id != nil {
 		selfAddr = id.Address()
 	}
-	if env.AuthorPubKey != "" && env.AuthorPubKey != selfAddr {
+	selfSess := m.selfSessionAddress()
+	isSelf := env.AuthorPubKey == selfAddr || (selfSess != "" && env.AuthorPubKey == selfSess)
+	if env.AuthorPubKey != "" && !isSelf {
 		m.mu.RLock()
 		node := m.node
 		m.mu.RUnlock()
 		if node != nil && !node.IsGatewayPeer(env.AuthorPubKey) {
-			m.state.UpsertPeer(store.PeerInfo{
-				Address:   env.AuthorPubKey,
-				ShortAddr: store.ShortAddr(env.AuthorPubKey),
-				IsDirect:  m.hasDirectOverlayPeer(env.AuthorPubKey),
-				InvitedBy: node.InvitedBy(env.AuthorPubKey),
-			})
+			if !m.syncRoomRoster("") {
+				m.state.UpsertPeer(store.PeerInfo{
+					Address:   env.AuthorPubKey,
+					ShortAddr: store.ShortAddr(env.AuthorPubKey),
+					IsDirect:  m.hasDirectOverlayPeer(env.AuthorPubKey),
+					InvitedBy: node.InvitedBy(env.AuthorPubKey),
+				})
+			}
 		}
 	}
 	m.state.AppendMessage(store.MessageItem{
@@ -501,10 +515,10 @@ func (m *Manager) handleRoomMessage(env *cot.Envelope, plaintext []byte) {
 		ScopeID:     "main",
 		Kind:        store.MessageText,
 		Author:      env.AuthorPubKey,
-		ShortAuthor: store.ShortAddr(env.AuthorPubKey),
+		ShortAuthor: m.state.ResolveDisplayName(env.AuthorPubKey, ""),
 		Text:        text,
 		Timestamp:   time.UnixMilli(env.Timestamp),
-		IsSelf:      env.AuthorPubKey == selfAddr,
+		IsSelf:      isSelf,
 	})
 }
 
@@ -526,6 +540,82 @@ func (m *Manager) hasDirectOverlayPeer(addr string) bool {
 	return false
 }
 
+func (m *Manager) selfSessionAddress() string {
+	m.mu.RLock()
+	node := m.node
+	roomID := m.roomID
+	m.mu.RUnlock()
+	if node == nil || roomID == "" {
+		return ""
+	}
+	if sc, ok := any(node).(interface{ ChannelSessionAddress(string) string }); ok {
+		return sc.ChannelSessionAddress(roomID)
+	}
+	return ""
+}
+
+func (m *Manager) syncRoomRoster(roomID string) bool {
+	m.mu.RLock()
+	node := m.node
+	activeRoom := m.roomID
+	id := m.id
+	m.mu.RUnlock()
+	if node == nil || activeRoom == "" {
+		return false
+	}
+	if roomID != "" && roomID != activeRoom {
+		return true
+	}
+	raw, err := callNodeJSONMethod(node, "ChannelMembers", activeRoom)
+	if err != nil {
+		return false
+	}
+	var members []struct {
+		SessionPub   string `json:"session_pub"`
+		MasterPub    string `json:"master_pub"`
+		TransportPub string `json:"transport_pub"`
+		Fingerprint  string `json:"fingerprint"`
+		IsClaimed    bool   `json:"is_claimed"`
+		IsDirect     bool   `json:"is_direct"`
+	}
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return false
+	}
+	selfOverlay := ""
+	if id != nil {
+		selfOverlay = id.Address()
+	}
+	selfSess := m.selfSessionAddress()
+	peers := make([]store.PeerInfo, 0, len(members))
+	for _, mem := range members {
+		if mem.SessionPub == "" || mem.SessionPub == selfOverlay || (selfSess != "" && mem.SessionPub == selfSess) {
+			continue
+		}
+		if node.IsGatewayPeer(mem.SessionPub) || (mem.TransportPub != "" && node.IsGatewayPeer(mem.TransportPub)) {
+			continue
+		}
+		peers = append(peers, store.PeerInfo{
+			Address:      mem.SessionPub,
+			TransportPub: mem.TransportPub,
+			ShortAddr:    store.ShortAddr(mem.SessionPub),
+			MasterPub:    mem.MasterPub,
+			Fingerprint:  mem.Fingerprint,
+			IsClaimed:    mem.IsClaimed,
+			IsDirect:     mem.IsDirect || m.hasDirectOverlayPeer(mem.TransportPub) || m.hasDirectOverlayPeer(mem.SessionPub),
+			InvitedBy:    node.InvitedBy(mem.SessionPub),
+		})
+	}
+	if len(peers) == 0 && len(members) <= 1 {
+		return false
+	}
+	m.state.SyncPeers(peers)
+	return true
+}
+
+func (m *Manager) handleChannelMembersChanged(roomID string) {
+	m.syncRoomRoster(roomID)
+}
+
 func (m *Manager) handlePeerJoined(addr string) {
 	m.mu.RLock()
 	node := m.node
@@ -533,14 +623,15 @@ func (m *Manager) handlePeerJoined(addr string) {
 	if node == nil || node.IsGatewayPeer(addr) {
 		return
 	}
-	// Overlay peer discovery includes nodes from other rooms (HyParView / gateway mesh).
-	// Never insert an arbitrary overlay peer into the room roster here; only update
-	// directness if the peer is already a known member of the current room.
-	m.state.MarkPeerDirect(addr, true)
+	if !m.syncRoomRoster("") {
+		m.state.MarkPeerDirect(addr, true)
+	}
 }
 
 func (m *Manager) handlePeerLeft(addr string) {
-	m.state.RemovePeer(addr)
+	if !m.syncRoomRoster("") {
+		m.state.RemovePeer(addr)
+	}
 }
 
 func (m *Manager) handleChannelDiscovered(channelID, peer string) {
@@ -549,6 +640,9 @@ func (m *Manager) handleChannelDiscovered(channelID, peer string) {
 	roomID := m.roomID
 	m.mu.RUnlock()
 	if node == nil || channelID != roomID || node.IsGatewayPeer(peer) {
+		return
+	}
+	if m.syncRoomRoster(channelID) && len(m.state.PeersSnapshot()) > 0 {
 		return
 	}
 	m.state.UpsertPeer(store.PeerInfo{
@@ -574,14 +668,18 @@ func (m *Manager) handleEpochCommit(commit *cot.EpochCommit) {
 	if id := m.Identity(); id != nil {
 		selfAddr = id.Address()
 	}
-	if commit.AddedPeer != "" && commit.AddedPeer != selfAddr {
-		m.state.UpsertPeer(store.PeerInfo{
-			Address:   commit.AddedPeer,
-			ShortAddr: store.ShortAddr(commit.AddedPeer),
-			IsDirect:  m.hasDirectOverlayPeer(commit.AddedPeer),
-			InvitedBy: m.InvitedBy(commit.AddedPeer),
-		})
-		m.state.AppendSystemMessage("main", fmt.Sprintf("Admitted %s (Epoch %d).", store.ShortAddr(commit.AddedPeer), commit.EpochID))
+	selfSess := m.selfSessionAddress()
+	m.syncRoomRoster(roomID)
+	if commit.AddedPeer != "" && commit.AddedPeer != selfAddr && (selfSess == "" || commit.AddedPeer != selfSess) {
+		if !m.syncRoomRoster(roomID) {
+			m.state.UpsertPeer(store.PeerInfo{
+				Address:   commit.AddedPeer,
+				ShortAddr: store.ShortAddr(commit.AddedPeer),
+				IsDirect:  m.hasDirectOverlayPeer(commit.AddedPeer),
+				InvitedBy: m.InvitedBy(commit.AddedPeer),
+			})
+		}
+		m.state.AppendSystemMessage("main", fmt.Sprintf("Admitted %s (Epoch %d).", m.state.ResolveDisplayName(commit.AddedPeer, ""), commit.EpochID))
 	} else if commit.AddedPeer == "" && commit.EvictedPeer == "" {
 		m.state.AppendSystemMessage("main", fmt.Sprintf("Room encryption key rotated to Epoch %d.", commit.EpochID))
 	}
