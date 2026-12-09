@@ -6,7 +6,7 @@ require (
 	fyne.io/fyne/v2 v2.8.4
 	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4
 	github.com/coder/websocket v1.8.16
-	github.com/datf/cotilla-protocol v0.0.10
+	github.com/datf/cotilla-protocol v0.0.11
 	github.com/gen2brain/malgo v0.11.28
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646
