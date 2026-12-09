@@ -387,22 +387,27 @@ func TestThreePeerSFrameCallAndEvictionRevocation(t *testing.T) {
 		t.Fatalf("charlie.JoinCall: %v", err)
 	}
 
-	// Wait for SFrame-encrypted Opus frames to be decrypted across peers.
+	roomID, _ := aliceState.RoomID.Get()
+	bobCallAddr := bob.Node().ChannelSessionAddress(roomID)
+	charlieCallAddr := charlie.Node().ChannelSessionAddress(roomID)
+
+	// Wait for SFrame-encrypted Opus frames to be decrypted across all 3 peers and both secondary PCs on Alice.
 	waitFor(t, 15*time.Second, "SFrame audio decrypted across 3-peer call", func() bool {
 		return alice.MediaTransport().Stats().DecryptedAudio > 0 &&
 			bob.MediaTransport().Stats().DecryptedAudio > 0 &&
-			charlie.MediaTransport().Stats().DecryptedAudio > 0
+			charlie.MediaTransport().Stats().DecryptedAudio > 0 &&
+			alice.MediaTransport().HasPeer(roomID, bobCallAddr) &&
+			alice.MediaTransport().HasPeer(roomID, charlieCallAddr)
 	})
 
 	// Alice evicts Charlie -> Charlie's SFrame key must be revoked and secondary PC closed.
 	if err := alice.EvictPeer(charlie.Identity().Address(), "call-kick"); err != nil {
 		t.Fatalf("alice.EvictPeer: %v", err)
 	}
-	roomID, _ := aliceState.RoomID.Get()
 	waitFor(t, 8*time.Second, "alice closes charlie secondary call PC after eviction", func() bool {
-		return !alice.MediaTransport().HasPeer(roomID, charlie.Identity().Address())
+		return !alice.MediaTransport().HasPeer(roomID, charlieCallAddr)
 	})
-	if !alice.MediaTransport().HasPeer(roomID, bob.Identity().Address()) {
+	if !alice.MediaTransport().HasPeer(roomID, bobCallAddr) {
 		t.Fatal("expected alice <-> bob secondary call PC to remain connected after charlie eviction")
 	}
 }
