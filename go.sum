@@ -12,8 +12,8 @@ github.com/blackjack/webcam v0.6.2 h1:dp+WsZzibSBqJ2GJwtqaJu0zsAseAlyASovhaaFpxh
 github.com/blackjack/webcam v0.6.2/go.mod h1:zs+RkUZzqpFPHPiwBZ6U5B34ZXXe9i+SiHLKnnukJuI=
 github.com/clipperhouse/uax29/v2 v2.2.0 h1:ChwIKnQN3kcZteTXMgb1wztSgaU+ZemkgWdohwgs8tY=
 github.com/clipperhouse/uax29/v2 v2.2.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
-github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
-github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
+github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/datf/cotilla-protocol v0.0.9 h1:ec0A1/VcvyvJjjE/jyjHDDM6QD1wCdXciPn2P+zdsVk=
 github.com/datf/cotilla-protocol v0.0.9/go.mod h1:v/ZAWt3JqkoXg5m/cz7YsDQbJchoBe1p3E7h0u2MyfE=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
