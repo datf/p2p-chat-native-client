@@ -122,11 +122,17 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 		})
 		resetIDBtn.Importance = widget.DangerImportance
 
-		return container.NewVScroll(widget.NewForm(
-			widget.NewFormItem("Ed25519 Key", signLbl),
-			widget.NewFormItem("X25519 Key", encLbl),
-			widget.NewFormItem("Identity Seed", seedEntry),
-			widget.NewFormItem("Actions", container.NewHBox(copySeedBtn, importSeedBtn, resetIDBtn)),
+		acctMgr := mgr.AccountManager()
+		return container.NewVScroll(container.NewVBox(
+			BuildAccountsPanel(win, mgr, acctMgr),
+			widget.NewSeparator(),
+			widget.NewLabel("Overlay Transport Identity"),
+			widget.NewForm(
+				widget.NewFormItem("Ed25519 Key", signLbl),
+				widget.NewFormItem("X25519 Key", encLbl),
+				widget.NewFormItem("Identity Seed", seedEntry),
+				widget.NewFormItem("Actions", container.NewHBox(copySeedBtn, importSeedBtn, resetIDBtn)),
+			),
 		))
 	}
 

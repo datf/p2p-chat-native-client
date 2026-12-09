@@ -20,38 +20,55 @@ const (
 type ChangeTopic string
 
 const (
-	TopicSessions    ChangeTopic = "sessions"
-	TopicMessages    ChangeTopic = "messages"
-	TopicPeers       ChangeTopic = "peers"
-	TopicCallPeers   ChangeTopic = "call_peers"
-	TopicRecentRooms ChangeTopic = "recent_rooms"
-	TopicDMInvite    ChangeTopic = "dm_invite"
-	TopicToast       ChangeTopic = "toast"
-	TopicEviction    ChangeTopic = "eviction"
+	TopicSessions       ChangeTopic = "sessions"
+	TopicMessages       ChangeTopic = "messages"
+	TopicPeers          ChangeTopic = "peers"
+	TopicCallPeers      ChangeTopic = "call_peers"
+	TopicRecentRooms    ChangeTopic = "recent_rooms"
+	TopicDMInvite       ChangeTopic = "dm_invite"
+	TopicToast          ChangeTopic = "toast"
+	TopicEviction       ChangeTopic = "eviction"
+	TopicAccount        ChangeTopic = "account"
+	TopicProfiles       ChangeTopic = "profiles"
+	TopicPairingRequest ChangeTopic = "pairing_request"
+	TopicVaultLock      ChangeTopic = "vault_lock"
 )
 
 // PeerInfo tracks an overlay/room peer's state for the sidebar and context menu.
 type PeerInfo struct {
-	Address    string
-	ShortAddr  string
-	IsDirect   bool
-	InvitedBy  string
-	InCall     bool
-	HasAudio   bool
-	HasVideo   bool
-	IsScreen   bool
-	IsSpeaking bool
+	Address      string
+	ShortAddr    string
+	IsDirect     bool
+	InvitedBy    string
+	InCall       bool
+	HasAudio     bool
+	HasVideo     bool
+	IsScreen     bool
+	IsSpeaking   bool
+	MasterPub    string
+	Fingerprint  string
+	IsClaimed    bool
+	DisplayName  string
+	Status       string
+	AvatarHash   string
+	DeviceCount  int
+	SessionAddrs []string
 }
 
 // ChatSession represents either the primary group room ("main") or an isolated 1:1 DM.
 type ChatSession struct {
-	ID          string
-	Name        string
-	IsDM        bool
-	RoomID      string
-	RoomKey     string
-	PeerAddr    string
-	UnreadCount int
+	ID               string
+	Name             string
+	IsDM             bool
+	RoomID           string
+	RoomKey          string
+	PeerAddr         string
+	UnreadCount      int
+	GroupType        string
+	Description      string
+	CreatorMasterPub string
+	IsCreator        bool
+	IsOffline        bool
 }
 
 // MessageItem represents a chat line, system event, or on-demand file attachment.

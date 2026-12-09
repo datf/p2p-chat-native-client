@@ -174,6 +174,7 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 		})
 	}
 	sh.loadPreferences()
+	sh.initAccountStartup()
 	sh.applyTheme()
 	sh.buildViews()
 	sh.bindState()
@@ -185,6 +186,43 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 	sh.setupBackNavigation()
 	win.SetContent(sh.rootStack)
 	return sh
+}
+
+func (s *AppShell) initAccountStartup() {
+	acctMgr := s.Manager.AccountManager()
+	if acctMgr == nil {
+		return
+	}
+	acctMgr.SetOnPairingRequest(func(info session.PendingPairingInfo) {
+		fyne.Do(func() {
+			if s.suppressModalDialogs {
+				return
+			}
+			ShowApprovePairingDialog(s.Win, info.DeviceLabel, info.SASCode, func() {
+				if err := acctMgr.ApprovePairing(info.Token); err != nil {
+					dialog.ShowError(err, s.Win)
+				}
+				acctMgr.ClearPendingPairing()
+			}, func() {
+				_ = acctMgr.RejectPairing(info.Token)
+				acctMgr.ClearPendingPairing()
+			})
+		})
+	})
+	locked, err := acctMgr.LoadStartupIdentity()
+	if err == nil && locked && !s.suppressModalDialogs {
+		fyne.Do(func() {
+			ShowVaultUnlockDialog(s.Win, func(passphrase string) error {
+				if err := acctMgr.UnlockVault(passphrase); err != nil {
+					return err
+				}
+				s.State.PushToast("Account vault unlocked", false)
+				return nil
+			}, func() {
+				_ = acctMgr.SwitchAccount("")
+			})
+		})
+	}
 }
 
 func (s *AppShell) loadPreferences() {
@@ -396,6 +434,10 @@ func (s *AppShell) buildViews() {
 		},
 		OnPeerDetails: func(peer store.PeerInfo) {
 			peer.InvitedBy = s.Manager.InvitedBy(peer.Address)
+			if peer.IsClaimed && peer.Fingerprint != "" {
+				ShowPeerFingerprintDialog(s.Win, peer)
+				return
+			}
 			ShowPeerDetailsDialog(s.Win, peer)
 		},
 		GetPeerGain: func(peerAddr string) float64 {
@@ -427,7 +469,11 @@ func (s *AppShell) buildViews() {
 		},
 		OnEvictPeer: func(peer store.PeerInfo) {
 			ShowEvictPeerDialog(s.Win, peer, func(reason string) {
-				if err := s.Manager.EvictPeer(peer.Address, reason); err != nil {
+				target := peer.Address
+				if peer.MasterPub != "" {
+					target = peer.MasterPub
+				}
+				if err := s.Manager.EvictPeer(target, reason); err != nil {
 					dialog.ShowError(err, s.Win)
 				}
 			})
@@ -565,11 +611,19 @@ func (s *AppShell) buildViews() {
 		},
 		OnPeerDetails: func(peer store.PeerInfo) {
 			peer.InvitedBy = s.Manager.InvitedBy(peer.Address)
+			if peer.IsClaimed && peer.Fingerprint != "" {
+				ShowPeerFingerprintDialog(s.Win, peer)
+				return
+			}
 			ShowPeerDetailsDialog(s.Win, peer)
 		},
 		OnEvictPeer: func(peer store.PeerInfo) {
 			ShowEvictPeerDialog(s.Win, peer, func(reason string) {
-				if err := s.Manager.EvictPeer(peer.Address, reason); err != nil {
+				target := peer.Address
+				if peer.MasterPub != "" {
+					target = peer.MasterPub
+				}
+				if err := s.Manager.EvictPeer(target, reason); err != nil {
 					dialog.ShowError(err, s.Win)
 				}
 			})

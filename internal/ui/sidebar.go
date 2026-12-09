@@ -7,6 +7,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/datf/p2p-chat-native-client/internal/session"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
@@ -112,7 +113,18 @@ func NewSidebarView(win fyne.Window, state *store.AppState, cb SidebarCallbacks)
 			menuBtn := c.Objects[2].(*widget.Button)
 
 			avatar.SetPeer(p.Address, p.IsSpeaking)
-			lbl.SetText(p.ShortAddr)
+			name := p.ShortAddr
+			if p.DisplayName != "" {
+				name = p.DisplayName
+			}
+			if p.IsClaimed {
+				if p.DeviceCount > 1 {
+					name = fmt.Sprintf("%s ✓ (%d)", name, p.DeviceCount)
+				} else {
+					name = name + " ✓"
+				}
+			}
+			lbl.SetText(name)
 			peerCopy := p
 			menuBtn.OnTapped = func() {
 				s.showPeerContextMenu(menuBtn, peerCopy)
@@ -195,9 +207,9 @@ func (s *SidebarView) RefreshSessions(sessions []store.ChatSession) {
 	s.DMList.Refresh()
 }
 
-// RefreshPeers updates the room peer roster.
+// RefreshPeers updates the room peer roster, deduplicating multi-device claimed accounts.
 func (s *SidebarView) RefreshPeers(peers []store.PeerInfo) {
-	s.peers = append([]store.PeerInfo(nil), peers...)
+	s.peers = session.DeduplicatePeersByMaster(peers)
 	s.PeerList.Refresh()
 }
 

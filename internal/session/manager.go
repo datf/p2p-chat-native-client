@@ -53,6 +53,7 @@ type Manager struct {
 	state *store.AppState
 	dbg   *debuglog.Logger
 	med   *media.Manager
+	acct  *AccountManager
 
 	mu            sync.RWMutex
 	id            *cot.Identity
@@ -120,7 +121,7 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 	if med == nil {
 		med = media.NewManager(true)
 	}
-	return &Manager{
+	m := &Manager{
 		state:           state,
 		dbg:             dbg,
 		med:             med,
@@ -135,6 +136,13 @@ func NewManager(state *store.AppState, dbg *debuglog.Logger, med *media.Manager)
 		attachmentPaths: make(map[string]string),
 		callFrames:      make(map[string][]store.ReceivedCallFrame),
 	}
+	m.acct, _ = NewAccountManager(m, nil)
+	return m
+}
+
+// AccountManager returns the singleton AccountManager owned by this Manager.
+func (m *Manager) AccountManager() *AccountManager {
+	return m.acct
 }
 
 // SetUserAgent overrides the User-Agent header sent on outbound signaling handshakes.
@@ -435,6 +443,7 @@ func (m *Manager) buildHooks() cot.Hooks {
 	}
 	setOptionalHook(&hooks, "OnMessageEdit", m.handleRoomMessageEdit)
 	setOptionalHook(&hooks, "OnMessageDelete", m.handleRoomMessageDelete)
+	attachAccountHooks(&hooks, m.state, m.acct)
 	return hooks
 }
 
@@ -584,7 +593,19 @@ func (m *Manager) handleMemberEvicted(evictedPeer, evictor, reason string, epoch
 	if id := m.Identity(); id != nil {
 		selfAddr = id.Address()
 	}
-	if evictedPeer == selfAddr {
+	selfSess, selfMaster := "", ""
+	if n := m.Node(); n != nil {
+		if sc, ok := any(n).(interface{ ChannelSessionAddress(string) string }); ok {
+			m.mu.RLock()
+			rid := m.roomID
+			m.mu.RUnlock()
+			selfSess = sc.ChannelSessionAddress(rid)
+		}
+		if mc, ok := any(n).(masterNodeCompat); ok {
+			selfMaster = mc.MasterAddress()
+		}
+	}
+	if evictedPeer == selfAddr || (selfSess != "" && evictedPeer == selfSess) || (selfMaster != "" && evictedPeer == selfMaster) {
 		_ = m.state.IsEvicted.Set(true)
 		msg := fmt.Sprintf("You were removed from the group room by %s.", store.ShortAddr(evictor))
 		if reason != "" {
