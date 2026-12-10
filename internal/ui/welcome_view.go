@@ -16,12 +16,12 @@ import (
 // WelcomeView renders the onboarding screen: Create Burner Room, Join via Invite Link/Hash,
 // Recent Spaces list, and Settings trigger.
 type WelcomeView struct {
-	Root         fyne.CanvasObject
-	CreateBtn    *widget.Button
-	JoinEntry    *widget.Entry
-	JoinBtn      *widget.Button
-	ImportBtn    *widget.Button
-	SettingsBtn  *widget.Button
+	Root             fyne.CanvasObject
+	CreateBtn        *widget.Button
+	JoinEntry        *widget.Entry
+	JoinBtn          *widget.Button
+	ImportBtn        *widget.Button
+	SettingsBtn      *widget.Button
 	RecentList       *widget.List
 	recent           []store.RecentRoom
 	onJoinRecent     func(link string)

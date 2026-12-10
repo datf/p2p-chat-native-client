@@ -85,32 +85,32 @@ type ChatSession struct {
 
 // MessageItem represents a chat line, system event, or on-demand file attachment.
 type MessageItem struct {
-	ID             string
-	ScopeID        string
-	Kind           MessageKind
+	ID              string
+	ScopeID         string
+	Kind            MessageKind
 	Author          string
 	AuthorMasterPub string
 	ShortAuthor     string
-	Text           string
-	Timestamp      time.Time
-	Edited         bool
-	EditedAt       time.Time
-	Deleted        bool
-	IsSelf         bool
-	FileID         string
-	FileName       string
-	FileHash       string
-	FileSize       int64
-	FileMIME       string
-	IsOffer        bool
-	IsDownloading  bool
-	ReceivedChunks int
-	TotalChunks    int
-	Progress       float64
-	Verified       bool
-	LocalPath      string
-	DownloadError  string
-	Data           []byte
+	Text            string
+	Timestamp       time.Time
+	Edited          bool
+	EditedAt        time.Time
+	Deleted         bool
+	IsSelf          bool
+	FileID          string
+	FileName        string
+	FileHash        string
+	FileSize        int64
+	FileMIME        string
+	IsOffer         bool
+	IsDownloading   bool
+	ReceivedChunks  int
+	TotalChunks     int
+	Progress        float64
+	Verified        bool
+	LocalPath       string
+	DownloadError   string
+	Data            []byte
 }
 
 // CallParticipant tracks a participant rendered on the MediaStage.
