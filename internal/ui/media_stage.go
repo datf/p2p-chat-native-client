@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"strings"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -57,6 +58,7 @@ type MediaStageView struct {
 	cb                 MediaStageCallbacks
 	layoutMode         CallLayoutMode
 	pinnedPeerAddr     string
+	tilesMu            sync.RWMutex
 	tileFitModes       map[string]VideoFitMode
 	tiles              map[string]*CallTile
 	lastParticipants   []store.CallParticipant
@@ -215,15 +217,30 @@ func (v *MediaStageView) SetPinnedPeer(peerAddr string) {
 
 // SetTileFitMode updates a peer tile's Fit/Crop display mode (default: VideoFitContain).
 func (v *MediaStageView) SetTileFitMode(peerAddr string, mode VideoFitMode) {
+	v.tilesMu.Lock()
 	v.tileFitModes[peerAddr] = mode
-	if tile, ok := v.tiles[peerAddr]; ok {
+	tile, ok := v.tiles[peerAddr]
+	v.tilesMu.Unlock()
+	if ok && tile != nil {
 		tile.SetFitMode(mode)
 	}
 }
 
 // RefreshPeerGain updates the volume pill badge on peerAddr's tile if present.
 func (v *MediaStageView) RefreshPeerGain(peerAddr string, gain float64) {
-	if tile, ok := v.tiles[peerAddr]; ok {
+	raw := stripTilePrefix(peerAddr)
+	v.tilesMu.RLock()
+	var matched []*CallTile
+	if tile, ok := v.tiles[peerAddr]; ok && tile != nil {
+		matched = append(matched, tile)
+	}
+	if camID := "cam:" + raw; camID != peerAddr {
+		if tile, ok := v.tiles[camID]; ok && tile != nil {
+			matched = append(matched, tile)
+		}
+	}
+	v.tilesMu.RUnlock()
+	for _, tile := range matched {
 		tile.SetPeerGain(gain)
 	}
 }
@@ -231,11 +248,13 @@ func (v *MediaStageView) RefreshPeerGain(peerAddr string, gain float64) {
 // UpdateTileFrame pushes a decoded video frame directly to tileID's tile with coalescing,
 // bypassing structural layout rebuilds. Accepts "cam:<peer>", "screen:<peer>", or bare "<peer>".
 func (v *MediaStageView) UpdateTileFrame(tileID string, frame image.Image) {
-	if tile, ok := v.tiles[tileID]; ok {
-		tile.SetFrameAsync(frame)
-		return
+	v.tilesMu.RLock()
+	tile, ok := v.tiles[tileID]
+	if !ok {
+		tile, ok = v.tiles["cam:"+tileID]
 	}
-	if tile, ok := v.tiles["cam:"+tileID]; ok {
+	v.tilesMu.RUnlock()
+	if ok && tile != nil {
 		tile.SetFrameAsync(frame)
 	}
 }
@@ -243,7 +262,9 @@ func (v *MediaStageView) UpdateTileFrame(tileID string, frame image.Image) {
 // ResetForLeave clears per-tile UI state (pinning and Fit/Crop overrides).
 func (v *MediaStageView) ResetForLeave() {
 	v.pinnedPeerAddr = ""
+	v.tilesMu.Lock()
 	clear(v.tileFitModes)
+	v.tilesMu.Unlock()
 	v.lastLayoutSig = ""
 	v.syncPinButton()
 }
@@ -276,11 +297,15 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 	seen := make(map[string]bool, len(tileViews))
 	for _, tv := range tileViews {
 		seen[tv.PeerAddr] = true
-		rawPeer := strings.TrimPrefix(strings.TrimPrefix(tv.PeerAddr, "cam:"), "screen:")
+		rawPeer := stripTilePrefix(tv.PeerAddr)
+		v.tilesMu.RLock()
 		tile, ok := v.tiles[tv.PeerAddr]
+		v.tilesMu.RUnlock()
 		if !ok {
 			tile = v.newWiredTile(tv)
+			v.tilesMu.Lock()
 			v.tiles[tv.PeerAddr] = tile
+			v.tilesMu.Unlock()
 		} else {
 			tile.SetParticipant(tv)
 		}
@@ -289,12 +314,14 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 		}
 		tile.SetPinned(v.pinnedPeerAddr != "" && (v.pinnedPeerAddr == tv.PeerAddr || v.pinnedPeerAddr == rawPeer))
 	}
+	v.tilesMu.Lock()
 	for addr := range v.tiles {
 		if !seen[addr] {
 			delete(v.tiles, addr)
 			delete(v.tileFitModes, addr)
 		}
 	}
+	v.tilesMu.Unlock()
 	if len(tileViews) <= 1 && v.pinnedPeerAddr != "" {
 		v.pinnedPeerAddr = ""
 		v.syncPinButton()
@@ -328,6 +355,7 @@ func (v *MediaStageView) applyGridLayout(participants []store.CallParticipant) {
 	var sig strings.Builder
 	sig.WriteString("grid:")
 	objs := make([]fyne.CanvasObject, 0, len(participants))
+	v.tilesMu.RLock()
 	for _, p := range participants {
 		sig.WriteString(p.PeerAddr)
 		sig.WriteByte(',')
@@ -335,6 +363,7 @@ func (v *MediaStageView) applyGridLayout(participants []store.CallParticipant) {
 			objs = append(objs, tile)
 		}
 	}
+	v.tilesMu.RUnlock()
 	if sig.String() == v.lastLayoutSig {
 		return
 	}
@@ -377,18 +406,20 @@ func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipa
 	}
 	v.lastLayoutSig = sig.String()
 
+	v.tilesMu.RLock()
 	primaryTile := v.tiles[sel.Primary.PeerAddr]
+	stripObjs := make([]fyne.CanvasObject, 0, len(sel.Strip))
+	for _, sp := range sel.Strip {
+		if st, ok := v.tiles[sp.PeerAddr]; ok {
+			stripObjs = append(stripObjs, st)
+		}
+	}
+	v.tilesMu.RUnlock()
 	if sel.IsSinglePane || len(sel.Strip) == 0 {
 		v.stripRow.Objects = nil
 		v.stripScroll.Hide()
 		v.presenterContainer.Objects = []fyne.CanvasObject{primaryTile}
 	} else {
-		stripObjs := make([]fyne.CanvasObject, 0, len(sel.Strip))
-		for _, sp := range sel.Strip {
-			if st, ok := v.tiles[sp.PeerAddr]; ok {
-				stripObjs = append(stripObjs, st)
-			}
-		}
 		v.stripRow.Objects = stripObjs
 		v.stripScroll.Show()
 		v.presenterContainer.Objects = []fyne.CanvasObject{primaryTile, v.stripScroll}
@@ -400,12 +431,18 @@ func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipa
 }
 
 func (v *MediaStageView) openTileMenu(tileID string, pos fyne.Position) {
+	v.tilesMu.RLock()
 	tile, ok := v.tiles[tileID]
+	v.tilesMu.RUnlock()
 	if !ok {
 		return
 	}
 	p := tile.participant
-	rawPeer := strings.TrimPrefix(strings.TrimPrefix(p.PeerAddr, "cam:"), "screen:")
+	rawPeer := stripTilePrefix(p.PeerAddr)
+	menuName := p.DisplayName
+	if menuName == "" {
+		menuName = p.ShortAddr
+	}
 	subtitle := ""
 	var peerInfo *store.PeerInfo
 	if p.IsLocal {
@@ -428,7 +465,7 @@ func (v *MediaStageView) openTileMenu(tileID string, pos fyne.Position) {
 	}
 	ShowPeerContextPopUp(v.win, pos, PeerContextMenuTarget{
 		PeerAddr:   rawPeer,
-		ShortAddr:  p.ShortAddr,
+		ShortAddr:  menuName,
 		Subtitle:   subtitle,
 		IsLocal:    p.IsLocal,
 		InCallTile: true,

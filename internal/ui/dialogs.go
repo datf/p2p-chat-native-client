@@ -59,15 +59,23 @@ func ShowPeerDetailsDialog(win fyne.Window, peer store.PeerInfo) {
 		widget.NewLabel(inviter),
 		copyBtn,
 	)
-	dialog.NewCustom("Peer Details — "+peer.ShortAddr, "Close", content, win).Show()
+	peerTitle := peer.DisplayName
+	if peerTitle == "" {
+		peerTitle = peer.ShortAddr
+	}
+	dialog.NewCustom("Peer Details — "+peerTitle, "Close", content, win).Show()
 }
 
 // ShowEvictPeerDialog asks for confirmation and an optional reason before proposing an MLS eviction commit.
 func ShowEvictPeerDialog(win fyne.Window, peer store.PeerInfo, onConfirm func(reason string)) {
 	reasonEntry := widget.NewEntry()
 	reasonEntry.SetPlaceHolder("Optional reason (e.g., spam)")
+	peerLabel := peer.DisplayName
+	if peerLabel == "" {
+		peerLabel = peer.ShortAddr
+	}
 	form := []*widget.FormItem{
-		widget.NewFormItem("Member", widget.NewLabel(peer.ShortAddr)),
+		widget.NewFormItem("Member", widget.NewLabel(peerLabel)),
 		widget.NewFormItem("Reason", reasonEntry),
 	}
 	dialog.NewForm("Evict Member", "Evict & Rotate Key", "Cancel", form, func(ok bool) {
@@ -79,7 +87,14 @@ func ShowEvictPeerDialog(win fyne.Window, peer store.PeerInfo, onConfirm func(re
 
 // ShowDMInviteDialog prompts the user to accept or decline an incoming 1:1 DM invite.
 func ShowDMInviteDialog(win fyne.Window, inv store.PendingDMInvite, onDecision func(accept bool)) {
-	msg := fmt.Sprintf("%s invited you to an isolated 1:1 encrypted DM.", store.ShortAddr(inv.From))
+	senderLabel := inv.Title
+	if inv.Payload != nil && inv.Payload.SenderProfile != nil && inv.Payload.SenderProfile.DisplayName != "" {
+		senderLabel = inv.Payload.SenderProfile.DisplayName
+	}
+	if senderLabel == "" || senderLabel == "Direct Message" {
+		senderLabel = store.ShortAddr(inv.From)
+	}
+	msg := fmt.Sprintf("%s invited you to an isolated 1:1 encrypted DM.", senderLabel)
 	dialog.NewConfirm("Direct Message Invitation", msg, func(accept bool) {
 		if onDecision != nil {
 			onDecision(accept)

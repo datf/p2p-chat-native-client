@@ -133,6 +133,20 @@ func (m *Manager) RequestKeyFrame() {
 	}
 }
 
+// RequestKeyFrameForKind instructs only the camera or screen encoder to emit a keyframe.
+func (m *Manager) RequestKeyFrameForKind(mediaKind string) {
+	m.mu.RLock()
+	vc := m.VideoCodec
+	m.mu.RUnlock()
+	if kf, ok := vc.(interface{ RequestKeyFrameForKind(string) }); ok {
+		kf.RequestKeyFrameForKind(mediaKind)
+		return
+	}
+	if kf, ok := vc.(interface{ RequestKeyFrame() }); ok {
+		kf.RequestKeyFrame()
+	}
+}
+
 func (m *Manager) hasPendingScreenKeyFrame() bool {
 	m.mu.RLock()
 	vc := m.VideoCodec
@@ -567,7 +581,7 @@ func (m *Manager) StartCamera(onFrame func(img image.Image, encoded []byte)) err
 		log.Printf("[media] hardware camera unavailable (%v), using synthetic fallback", err)
 	}
 
-	go m.runSyntheticVideo(stopCh, 100*time.Millisecond, color.RGBA{R: 0x3b, G: 0x82, B: 0xf6, A: 0xff}, codec, onFrame)
+	go m.runSyntheticVideo(stopCh, 100*time.Millisecond, color.RGBA{R: 0x3b, G: 0x82, B: 0xf6, A: 0xff}, codec, false, onFrame)
 	return nil
 }
 
@@ -652,7 +666,7 @@ func (m *Manager) StartScreenShare(onFrame func(img image.Image, encoded []byte)
 		log.Printf("[media] hardware screen share unavailable (%v), using synthetic fallback", err)
 	}
 
-	go m.runSyntheticVideo(stopCh, 120*time.Millisecond, color.RGBA{R: 0x22, G: 0xc5, B: 0x5e, A: 0xff}, codec, onFrame)
+	go m.runSyntheticVideo(stopCh, 120*time.Millisecond, color.RGBA{R: 0x22, G: 0xc5, B: 0x5e, A: 0xff}, codec, true, onFrame)
 	return nil
 }
 
@@ -912,7 +926,10 @@ func computePCMSpeaking(pcm []byte) bool {
 	return math.Sqrt(sumSq/float64(samples)) > 400.0
 }
 
-func (m *Manager) runSyntheticVideo(stopCh <-chan struct{}, interval time.Duration, accent color.RGBA, codec VideoCodec, onFrame func(image.Image, []byte)) {
+func (m *Manager) runSyntheticVideo(stopCh <-chan struct{}, interval time.Duration, accent color.RGBA, codec VideoCodec, isScreen bool, onFrame func(image.Image, []byte)) {
+	capEnc, hasCapEnc := codec.(interface {
+		EncodeImageWithCap(img image.Image, maxW, maxH, fps int, isScreen bool) ([]byte, error)
+	})
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	tick := 0
@@ -923,7 +940,13 @@ func (m *Manager) runSyntheticVideo(stopCh <-chan struct{}, interval time.Durati
 		case <-ticker.C:
 			tick++
 			img := generateTestPattern(320, 200, tick, accent)
-			enc, err := codec.EncodeImage(img)
+			var enc []byte
+			var err error
+			if hasCapEnc {
+				enc, err = capEnc.EncodeImageWithCap(img, 320, 200, 10, isScreen)
+			} else {
+				enc, err = codec.EncodeImage(img)
+			}
 			if err == nil && len(enc) > 0 && onFrame != nil {
 				onFrame(img, enc)
 			}

@@ -431,7 +431,7 @@ func TestHandlePeerJoinedDoesNotLeakOverlayPeersIntoRoomRoster(t *testing.T) {
 		t.Fatalf("handlePeerJoined leaked overlay peers into room roster: %+v", peers)
 	}
 
-	// Only peers discovered in the active roomID are added to the room roster.
+	// In an MLS room, neither unrelated rooms nor unadmitted raw transport peers may leak into the roster.
 	mgr.handleChannelDiscovered("unrelated-room-999", stranger)
 	if peers := st.PeersSnapshot(); len(peers) != 0 {
 		t.Fatalf("handleChannelDiscovered for unrelated room leaked peer: %+v", peers)
@@ -439,14 +439,8 @@ func TestHandlePeerJoinedDoesNotLeakOverlayPeersIntoRoomRoster(t *testing.T) {
 
 	mgr.handleChannelDiscovered(roomID, memberB)
 	mgr.handleChannelDiscovered(roomID, memberC)
-	peers := st.PeersSnapshot()
-	if len(peers) != 2 {
-		t.Fatalf("expected 2 room peers, got %d (%+v)", len(peers), peers)
-	}
-	for _, p := range peers {
-		if p.Address == stranger {
-			t.Fatalf("stranger leaked into room roster: %+v", peers)
-		}
+	if peers := st.PeersSnapshot(); len(peers) != 0 {
+		t.Fatalf("unadmitted transport peers leaked into MLS room roster: %+v", peers)
 	}
 }
 

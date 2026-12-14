@@ -145,6 +145,68 @@ func (m *Manager) AccountManager() *AccountManager {
 	return m.acct
 }
 
+// SetAccountManager replaces the AccountManager (e.g., headless in-memory keyring vault).
+func (m *Manager) SetAccountManager(am *AccountManager) {
+	m.mu.Lock()
+	m.acct = am
+	m.mu.Unlock()
+}
+
+// EnsureOverlayNode starts a lightweight overlay-only cot.Node connected to signaling
+// when not yet in a room (e.g., for device pairing before joining a room).
+func (m *Manager) EnsureOverlayNode() error {
+	if m.Node() != nil {
+		return nil
+	}
+	if err := m.ensureIdentity(); err != nil {
+		return err
+	}
+	rk, err := cot.GenerateRoomKey()
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	id := m.id
+	cfg := m.cfg
+	stunURLs := append([]string(nil), m.stunURLs...)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.roomCtx = ctx
+	m.roomCancel = cancel
+	m.disconnected = false
+	m.mu.Unlock()
+
+	var node *cot.Node
+	pion := cotillartc.New(id.Address(), stunURLs, func(from string, data []byte) {
+		if node != nil {
+			node.HandleWire(from, data)
+		}
+	})
+	tr := &loggingTransport{inner: pion, dbg: m.dbg}
+	hooks := m.buildHooks()
+	node = cot.NewNode(id, "", rk, cfg, tr, hooks)
+	pion.OnOpen(func(addr string) {
+		node.AddPeer(addr)
+		if node.IsGatewayPeer(addr) {
+			node.QueryPeers()
+		}
+	})
+	pion.OnClose(func(addr string) {
+		node.RemovePeer(addr)
+	})
+
+	m.mu.Lock()
+	m.pion = pion
+	m.transport = tr
+	m.node = node
+	m.mu.Unlock()
+
+	node.StartMeshSupervisor(ctx, 2*time.Second)
+	go func() {
+		_ = m.connectSignaling(ctx)
+	}()
+	return nil
+}
+
 // SetUserAgent overrides the User-Agent header sent on outbound signaling handshakes.
 func (m *Manager) SetUserAgent(ua string) {
 	ua = strings.TrimSpace(ua)
@@ -310,7 +372,11 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 		return node.SendCallSignal(scopeID, target, kind, payload)
 	})
 	mediaTr.OnMediaFrame(m.handleInboundMediaFrame)
-	if kf, ok := any(mediaTr).(interface{ OnKeyFrameRequest(func(string)) }); ok {
+	if kfk, ok := any(mediaTr).(interface{ OnKeyFrameRequestKind(func(string, string)) }); ok {
+		kfk.OnKeyFrameRequestKind(func(_, mediaKind string) {
+			m.med.RequestKeyFrameForKind(mediaKind)
+		})
+	} else if kf, ok := any(mediaTr).(interface{ OnKeyFrameRequest(func(string)) }); ok {
 		kf.OnKeyFrameRequest(func(_ string) {
 			m.med.RequestKeyFrame()
 		})
@@ -384,6 +450,9 @@ func (m *Manager) initNode(roomID string, roomKey cot.RoomKey, invite *cot.Chann
 		Link:         hash,
 		JoinedAt:     time.Now().UnixMilli(),
 	})
+	if m.acct != nil {
+		m.acct.ApplyActiveAccountToNode()
+	}
 
 	go func() {
 		_ = m.connectSignaling(ctx)
@@ -605,9 +674,6 @@ func (m *Manager) syncRoomRoster(roomID string) bool {
 			InvitedBy:    node.InvitedBy(mem.SessionPub),
 		})
 	}
-	if len(peers) == 0 && len(members) <= 1 {
-		return false
-	}
 	m.state.SyncPeers(peers)
 	return true
 }
@@ -638,11 +704,20 @@ func (m *Manager) handleChannelDiscovered(channelID, peer string) {
 	m.mu.RLock()
 	node := m.node
 	roomID := m.roomID
+	id := m.id
 	m.mu.RUnlock()
 	if node == nil || channelID != roomID || node.IsGatewayPeer(peer) {
 		return
 	}
-	if m.syncRoomRoster(channelID) && len(m.state.PeersSnapshot()) > 0 {
+	if m.syncRoomRoster(channelID) {
+		return
+	}
+	selfOverlay := ""
+	if id != nil {
+		selfOverlay = id.Address()
+	}
+	selfSess := m.selfSessionAddress()
+	if peer == "" || peer == selfOverlay || (selfSess != "" && peer == selfSess) {
 		return
 	}
 	m.state.UpsertPeer(store.PeerInfo{
@@ -705,7 +780,7 @@ func (m *Manager) handleMemberEvicted(evictedPeer, evictor, reason string, epoch
 	}
 	if evictedPeer == selfAddr || (selfSess != "" && evictedPeer == selfSess) || (selfMaster != "" && evictedPeer == selfMaster) {
 		_ = m.state.IsEvicted.Set(true)
-		msg := fmt.Sprintf("You were removed from the group room by %s.", store.ShortAddr(evictor))
+		msg := fmt.Sprintf("You were removed from the group room by %s.", m.state.ResolveDisplayName(evictor, ""))
 		if reason != "" {
 			msg += " Reason: " + reason
 		}
@@ -714,9 +789,11 @@ func (m *Manager) handleMemberEvicted(evictedPeer, evictor, reason string, epoch
 		m.state.NotifyEviction()
 		return
 	}
+	evictedName := m.state.ResolveDisplayName(evictedPeer, "")
+	evictorName := m.state.ResolveDisplayName(evictor, "")
 	m.state.RemovePeer(evictedPeer)
 	m.state.RemoveCallParticipant(evictedPeer)
-	msg := fmt.Sprintf("%s was evicted by %s (Epoch %d).", store.ShortAddr(evictedPeer), store.ShortAddr(evictor), epochID)
+	msg := fmt.Sprintf("%s was evicted by %s (Epoch %d).", evictedName, evictorName, epochID)
 	if reason != "" {
 		msg += " Reason: " + reason
 	}

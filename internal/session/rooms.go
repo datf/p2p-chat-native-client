@@ -13,6 +13,11 @@ import (
 // CreateRoom generates a new burner room ID and RoomKey, establishes MLS Epoch 1,
 // and connects to the signaling gateway.
 func (m *Manager) CreateRoom() error {
+	return m.CreateRoomWithProps("", "")
+}
+
+// CreateRoomWithProps creates a new burner room with optional room Name and Description.
+func (m *Manager) CreateRoomWithProps(name, description string) error {
 	if err := m.ensureIdentity(); err != nil {
 		return err
 	}
@@ -21,7 +26,20 @@ func (m *Manager) CreateRoom() error {
 		return err
 	}
 	roomID := "room-" + cot.RandomID()[:16]
-	return m.initNode(roomID, roomKey, nil, true)
+	if err := m.initNode(roomID, roomKey, nil, true); err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	description = strings.TrimSpace(description)
+	if name != "" || description != "" {
+		m.state.SetMainRoomProperties(roomID, name, description)
+		if m.acct != nil {
+			_ = m.acct.UpdateGroupProperties(roomID, name, description)
+		} else if node := m.Node(); node != nil {
+			_, _ = invokeNodeMethodJSON(node, "UpdateGroupProperties", roomID, name, description)
+		}
+	}
+	return nil
 }
 
 // JoinRoomFromLink parses a Cotilla invite URL/hash and joins the room.
@@ -54,8 +72,21 @@ func (m *Manager) JoinRoomByCredentials(roomID, roomKeyStr string) error {
 
 // JoinRecentRoom rejoins a RecentRoom, preferring credential rejoin without an expired invite when claimed.
 func (m *Manager) JoinRecentRoom(r store.RecentRoom) error {
-	if m.acct != nil && m.acct.ActiveAccountID() != "" && r.RoomID != "" && r.BootstrapKey != "" {
-		return m.JoinRoomByCredentials(r.RoomID, r.BootstrapKey)
+	if m.acct != nil && m.acct.ActiveAccountID() != "" {
+		roomID, keyStr := r.RoomID, r.BootstrapKey
+		if (roomID == "" || keyStr == "") && r.Link != "" {
+			if parsedID, parsedKey, _, err := ParseInviteLink(r.Link); err == nil {
+				if roomID == "" {
+					roomID = parsedID
+				}
+				if keyStr == "" {
+					keyStr = parsedKey
+				}
+			}
+		}
+		if roomID != "" && keyStr != "" {
+			return m.JoinRoomByCredentials(roomID, keyStr)
+		}
 	}
 	if r.Link != "" {
 		return m.JoinRoomFromLink(r.Link)
@@ -219,11 +250,12 @@ func (m *Manager) EvictPeer(targetAddr, reason string) error {
 		return err
 	}
 	_ = m.state.ActiveEpoch.Set(int(commit.EpochID))
+	targetName := m.state.ResolveDisplayName(targetAddr, "")
 	m.state.RemovePeer(targetAddr)
 	m.state.RemoveCallParticipant(targetAddr)
 	m.med.RemovePeerMedia(targetAddr)
-	m.state.AppendSystemMessage("main", fmt.Sprintf("You evicted %s (Epoch %d).", store.ShortAddr(targetAddr), commit.EpochID))
-	m.state.PushToast("Evicted "+store.ShortAddr(targetAddr), false)
+	m.state.AppendSystemMessage("main", fmt.Sprintf("You evicted %s (Epoch %d).", targetName, commit.EpochID))
+	m.state.PushToast("Evicted "+targetName, false)
 	return nil
 }
 

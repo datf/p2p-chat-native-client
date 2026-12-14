@@ -132,6 +132,7 @@ func (m *Manager) handleAttachmentOffer(meta *cot.AttachmentMeta) {
 	if id := m.Identity(); id != nil {
 		selfAddr = id.Address()
 	}
+	selfSess := m.selfSessionAddress()
 	ts := time.Now()
 	if meta.Timestamp > 0 {
 		ts = time.UnixMilli(meta.Timestamp)
@@ -144,7 +145,7 @@ func (m *Manager) handleAttachmentOffer(meta *cot.AttachmentMeta) {
 		Author:        meta.AuthorPubKey,
 		ShortAuthor:   store.ShortAddr(meta.AuthorPubKey),
 		Timestamp:     ts,
-		IsSelf:        meta.AuthorPubKey == selfAddr,
+		IsSelf:        meta.AuthorPubKey == selfAddr || (selfSess != "" && meta.AuthorPubKey == selfSess),
 		FileID:        meta.FileID,
 		FileName:      meta.Name,
 		FileHash:      meta.Hash,

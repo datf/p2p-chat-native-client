@@ -422,6 +422,11 @@ func (s *AppShell) buildViews() {
 		},
 		s.openSettings,
 	)
+	s.Welcome.SetOnCreateWithProps(func(name, desc string) {
+		if err := s.Manager.CreateRoomWithProps(name, desc); err != nil {
+			dialog.ShowError(err, s.Win)
+		}
+	})
 	s.Welcome.SetOnJoinRecentRoom(func(r store.RecentRoom) {
 		if err := s.Manager.JoinRecentRoom(r); err != nil {
 			dialog.ShowError(err, s.Win)
@@ -459,10 +464,11 @@ func (s *AppShell) buildViews() {
 			if s.MediaStage != nil {
 				s.MediaStage.RefreshPeerGain(peerAddr, next)
 			}
+			peerLabel := s.State.ResolveDisplayName(peerAddr, "")
 			if next == 0 {
-				s.State.PushToast("Muted "+store.ShortAddr(peerAddr), false)
+				s.State.PushToast("Muted "+peerLabel, false)
 			} else {
-				s.State.PushToast("Unmuted "+store.ShortAddr(peerAddr), false)
+				s.State.PushToast("Unmuted "+peerLabel, false)
 			}
 			return next
 		},
@@ -602,7 +608,7 @@ func (s *AppShell) buildViews() {
 		},
 		GetPeerInfo: func(peerAddr string) *store.PeerInfo {
 			for _, p := range s.State.PeersSnapshot() {
-				if p.Address == peerAddr {
+				if p.Address == peerAddr || (p.TransportPub != "" && p.TransportPub == peerAddr) {
 					cp := p
 					return &cp
 				}
@@ -778,12 +784,21 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 		s.saveRecentRooms()
 	case store.TopicDMInvite:
 		if inv := s.State.PendingDMInviteSnapshot(); inv != nil && inv.Invite != nil {
-			s.notify("1:1 DM Invite", "Direct message invite from "+s.State.ResolveDisplayName(inv.From, ""))
+			senderMaster := ""
+			if inv.Payload != nil {
+				senderMaster = inv.Payload.SenderMasterPub
+			}
+			senderName := s.State.ResolveDisplayName(inv.From, senderMaster)
+			s.notify("1:1 DM Invite", "Direct message invite from "+senderName)
 			if s.suppressModalDialogs {
 				return
 			}
 			invID := inv.Invite.InviteID
-			ShowDMInviteDialog(s.Win, *inv, func(accept bool) {
+			invCopy := *inv
+			if invCopy.Title == "" || invCopy.Title == "Direct Message" {
+				invCopy.Title = senderName
+			}
+			ShowDMInviteDialog(s.Win, invCopy, func(accept bool) {
 				_ = s.Manager.RespondDM(invID, accept)
 			})
 		}

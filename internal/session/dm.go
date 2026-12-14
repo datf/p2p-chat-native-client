@@ -51,6 +51,16 @@ func (m *Manager) StartDMWithDetails(peerAddr string) (*cot.DirectInvite, *cot.I
 	if err := m.registerDMWithMaster(targetTransport, peerMasterPub, payload.RoomID, payload.RoomKey); err != nil {
 		return nil, nil, err
 	}
+	if as := node.AccountSync(); as != nil {
+		_ = as.BroadcastDMUpsert(cot.SavedDMRecord{
+			ScopeID:       payload.RoomID,
+			RoomKey:       payload.RoomKey,
+			PeerAddr:      targetTransport,
+			PeerMasterPub: peerMasterPub,
+			Title:         m.state.ResolveDisplayName(targetTransport, peerMasterPub),
+			JoinedAt:      time.Now().UnixMilli(),
+		})
+	}
 	m.state.SelectSession(targetTransport)
 	m.state.PushToast("DM invitation sent to "+m.state.ResolveDisplayName(targetTransport, peerMasterPub), false)
 	return inv, payload, nil
@@ -78,6 +88,16 @@ func (m *Manager) RespondDM(inviteID string, accept bool) error {
 		peerMasterPub := extractInviteSenderMaster(entry.Payload)
 		if err := m.registerDMWithMaster(entry.Invite.FromSignPub, peerMasterPub, entry.Payload.RoomID, entry.Payload.RoomKey); err != nil {
 			return err
+		}
+		if as := node.AccountSync(); as != nil {
+			_ = as.BroadcastDMUpsert(cot.SavedDMRecord{
+				ScopeID:       entry.Payload.RoomID,
+				RoomKey:       entry.Payload.RoomKey,
+				PeerAddr:      entry.Invite.FromSignPub,
+				PeerMasterPub: peerMasterPub,
+				Title:         m.state.ResolveDisplayName(entry.Invite.FromSignPub, peerMasterPub),
+				JoinedAt:      time.Now().UnixMilli(),
+			})
 		}
 		m.state.SelectSession(entry.Invite.FromSignPub)
 	}
@@ -300,9 +320,59 @@ func (m *Manager) CloseDM(peerAddr string) {
 
 	if ok && node != nil {
 		node.UnregisterDMScope(entry.RoomID)
-		_, _ = callNodeJSONMethod(node, "RemoveSyncedDM", entry.RoomID)
+		if as := node.AccountSync(); as != nil {
+			_ = as.BroadcastDMRemove(entry.RoomID)
+		}
 	}
 	m.state.CloseDMSession(peerAddr)
+}
+
+// LoadStoredAccount loads acct into the active cot.Node (if present), sets the local display name,
+// and hydrates all non-tombstoned SavedDMs into the session manager and AppState.
+func (m *Manager) LoadStoredAccount(acct *cot.StoredAccount) {
+	if acct == nil {
+		return
+	}
+	if acct.Profile != nil && acct.Profile.DisplayName != "" {
+		m.state.SetSelfProfile(acct.Profile.DisplayName, "")
+	}
+	if node := m.Node(); node != nil {
+		_ = node.LoadAccount(acct)
+	}
+	m.hydrateSavedDMs(acct)
+}
+
+func (m *Manager) hydrateSavedDMs(acct *cot.StoredAccount) {
+	if acct == nil || len(acct.SavedDMs) == 0 {
+		return
+	}
+	for scopeID, rec := range acct.SavedDMs {
+		if rec.RemovedAt != 0 || rec.RoomKey == "" {
+			continue
+		}
+		rid := rec.ScopeID
+		if rid == "" {
+			rid = scopeID
+		}
+		if rid == "" {
+			continue
+		}
+		peerAddr := rec.PeerAddr
+		if peerAddr == "" {
+			peerAddr = rec.PeerMasterPub
+		}
+		if peerAddr == "" {
+			continue
+		}
+		if rec.Title != "" {
+			m.state.SetPeerProfile(store.UserProfileInfo{
+				SessionPub:  peerAddr,
+				MasterPub:   rec.PeerMasterPub,
+				DisplayName: rec.Title,
+			}, peerAddr)
+		}
+		_ = m.registerDMWithMaster(peerAddr, rec.PeerMasterPub, rid, rec.RoomKey)
+	}
 }
 
 func extractInviteSenderMaster(payload *cot.InvitePayload) string {
@@ -388,11 +458,13 @@ func (m *Manager) handleInviteResponse(res *cot.InviteResponse) {
 		return
 	}
 	if res.Accepted {
-		m.state.AppendSystemMessage(res.FromSignPub, store.ShortAddr(res.FromSignPub)+" accepted your DM invitation.")
-		m.state.PushToast(store.ShortAddr(res.FromSignPub)+" accepted DM", false)
+		name := m.state.ResolveDisplayName(res.FromSignPub, "")
+		m.state.AppendSystemMessage(res.FromSignPub, name+" accepted your DM invitation.")
+		m.state.PushToast(name+" accepted DM", false)
 	} else {
-		m.state.AppendSystemMessage(res.FromSignPub, store.ShortAddr(res.FromSignPub)+" declined your DM invitation.")
-		m.state.PushToast(store.ShortAddr(res.FromSignPub)+" declined DM", true)
+		name := m.state.ResolveDisplayName(res.FromSignPub, "")
+		m.state.AppendSystemMessage(res.FromSignPub, name+" declined your DM invitation.")
+		m.state.PushToast(name+" declined DM", true)
 	}
 }
 

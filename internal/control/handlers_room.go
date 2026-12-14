@@ -16,6 +16,9 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		NewIdentity bool `json:"new_identity"`
 	}
 	_ = decodeOptionalJSON(r, &body)
+	if acct := s.mgr.AccountManager(); acct != nil && acct.ActiveAccountID() != "" {
+		_ = acct.SwitchAccount("")
+	}
 	if err := s.mgr.Reset(body.NewIdentity); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -197,14 +200,26 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if m.Kind == store.MessageSystem && !includeSystem {
 			continue
 		}
+		masterPub := m.AuthorMasterPub
+		if m.IsSelf && masterPub == "" {
+			if acct := s.mgr.AccountManager(); acct != nil {
+				masterPub = acct.ActiveAccountID()
+			}
+		}
+		pr, _ := s.state.PeerProfile(m.Author, masterPub)
+		authorName := s.state.ResolveDisplayName(m.Author, masterPub)
 		out = append(out, messageDTO{
-			ID:        m.ID,
-			Author:    m.Author,
-			Text:      m.Text,
-			Timestamp: m.Timestamp.UnixMilli(),
-			IsSelf:    m.IsSelf,
-			Edited:    m.Edited,
-			Deleted:   m.Deleted,
+			ID:               m.ID,
+			Author:           m.Author,
+			AuthorName:       authorName,
+			AuthorMasterPub:  pr.MasterPub,
+			AuthorAvatarHash: pr.AvatarHash,
+			AuthorHasAvatar:  pr.AvatarHash != "" && s.hasAvatar(pr.AvatarHash),
+			Text:             m.Text,
+			Timestamp:        m.Timestamp.UnixMilli(),
+			IsSelf:           m.IsSelf,
+			Edited:           m.Edited,
+			Deleted:          m.Deleted,
 		})
 	}
 	writeJSON(w, out)

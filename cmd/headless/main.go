@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"fyne.io/fyne/v2"
@@ -17,7 +18,40 @@ import (
 	"github.com/datf/p2p-chat-native-client/internal/session"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 	"github.com/datf/p2p-chat-native-client/internal/ui"
+	"github.com/datf/p2p-chat-native-client/internal/vault"
 )
+
+type memKeyring struct {
+	mu   sync.Mutex
+	keys map[string][]byte
+}
+
+func (k *memKeyring) GetKey(service, account string) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	v, ok := k.keys[service+":"+account]
+	if !ok {
+		return nil, vault.ErrKeyNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (k *memKeyring) SetKey(service, account string, key []byte) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.keys == nil {
+		k.keys = make(map[string][]byte)
+	}
+	k.keys[service+":"+account] = append([]byte(nil), key...)
+	return nil
+}
+
+func (k *memKeyring) DeleteKey(service, account string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.keys, service+":"+account)
+	return nil
+}
 
 func getEnv(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -56,6 +90,14 @@ func main() {
 	dbg := debuglog.New()
 	med := media.NewManagerWithCodecs(true, *realCodecs)
 	mgr := session.NewManager(state, dbg, med)
+	if tmpVaultDir, err := os.MkdirTemp("", "cotilla-headless-vault-*"); err == nil {
+		defer os.RemoveAll(tmpVaultDir)
+		if vs, err := vault.NewStore(tmpVaultDir, &memKeyring{}); err == nil {
+			if am, err := session.NewAccountManager(mgr, vs); err == nil {
+				mgr.SetAccountManager(am)
+			}
+		}
+	}
 	mgr.SetSignalingURL(*signalingURL)
 	if strings.TrimSpace(*stunURLs) != "" {
 		var urls []string

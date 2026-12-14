@@ -16,21 +16,29 @@ import (
 // WelcomeView renders the onboarding screen: Create Burner Room, Join via Invite Link/Hash,
 // Recent Spaces list, and Settings trigger.
 type WelcomeView struct {
-	Root             fyne.CanvasObject
-	CreateBtn        *widget.Button
-	JoinEntry        *widget.Entry
-	JoinBtn          *widget.Button
-	ImportBtn        *widget.Button
-	SettingsBtn      *widget.Button
-	RecentList       *widget.List
-	recent           []store.RecentRoom
-	onJoinRecent     func(link string)
-	onJoinRecentRoom func(r store.RecentRoom)
+	Root              fyne.CanvasObject
+	RoomNameEntry     *widget.Entry
+	RoomDescEntry     *widget.Entry
+	CreateBtn         *widget.Button
+	JoinEntry         *widget.Entry
+	JoinBtn           *widget.Button
+	ImportBtn         *widget.Button
+	SettingsBtn       *widget.Button
+	RecentList        *widget.List
+	recent            []store.RecentRoom
+	onJoinRecent      func(link string)
+	onJoinRecentRoom  func(r store.RecentRoom)
+	onCreateWithProps func(name, desc string)
 }
 
 // SetOnJoinRecentRoom registers a handler invoked when the user clicks a Recent Space entry.
 func (v *WelcomeView) SetOnJoinRecentRoom(fn func(r store.RecentRoom)) {
 	v.onJoinRecentRoom = fn
+}
+
+// SetOnCreateWithProps registers a handler invoked with optional room name & description.
+func (v *WelcomeView) SetOnCreateWithProps(fn func(name, desc string)) {
+	v.onCreateWithProps = fn
 }
 
 // NewWelcomeView builds the Welcome screen bound to state and callbacks.
@@ -61,7 +69,19 @@ func NewWelcomeView(
 		layout.NewSpacer(),
 	)
 
-	v.CreateBtn = widget.NewButtonWithIcon("Create Burner Room", theme.ContentAddIcon(), onCreate)
+	v.RoomNameEntry = widget.NewEntry()
+	v.RoomNameEntry.SetPlaceHolder("Optional space name (e.g., Design Sync)")
+	v.RoomDescEntry = widget.NewEntry()
+	v.RoomDescEntry.SetPlaceHolder("Optional description")
+	v.CreateBtn = widget.NewButtonWithIcon("Create Burner Room", theme.ContentAddIcon(), func() {
+		name := strings.TrimSpace(v.RoomNameEntry.Text)
+		desc := strings.TrimSpace(v.RoomDescEntry.Text)
+		if v.onCreateWithProps != nil {
+			v.onCreateWithProps(name, desc)
+		} else if onCreate != nil {
+			onCreate()
+		}
+	})
 	v.CreateBtn.Importance = widget.HighImportance
 
 	v.JoinEntry = widget.NewEntry()
@@ -125,6 +145,8 @@ func NewWelcomeView(
 		subtitle,
 		idRow,
 		widget.NewSeparator(),
+		v.RoomNameEntry,
+		v.RoomDescEntry,
 		v.CreateBtn,
 		widget.NewLabelWithStyle("Join via Invite Link", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		joinBox,

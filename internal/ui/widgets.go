@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"fyne.io/fyne/v2"
@@ -118,6 +119,7 @@ func (r *avatarRenderer) Destroy()                     {}
 // with speaking ring, Fit/Crop display mode, pinned/volume badges, and coalesced GPU frame updates.
 type CallTile struct {
 	widget.BaseWidget
+	mu             sync.Mutex
 	participant    store.CallParticipant
 	fitMode        VideoFitMode
 	pinned         bool
@@ -132,6 +134,7 @@ type CallTile struct {
 	sourceFrame image.Image
 	displayBufs [2]*image.RGBA
 	displayIdx  int
+	lastSize    fyne.Size
 	lastDrawW   int
 	lastDrawH   int
 }
@@ -154,46 +157,59 @@ func NewCallTile(p store.CallParticipant) *CallTile {
 
 // SetParticipant updates the tile's participant metadata and video frame.
 func (t *CallTile) SetParticipant(p store.CallParticipant) {
+	t.mu.Lock()
 	t.participant = p
+	t.mu.Unlock()
 	t.Refresh()
 }
 
 // SetFitMode updates whether video fits with black letterbox bands or crops to fill (never stretches).
 func (t *CallTile) SetFitMode(mode VideoFitMode) {
+	t.mu.Lock()
 	t.fitMode = mode
-	if t.renderer != nil {
+	r := t.renderer
+	if r != nil {
 		if mode == VideoFitCover {
-			t.renderer.img.FillMode = canvas.ImageFillCover
+			r.img.FillMode = canvas.ImageFillCover
 		} else {
-			t.renderer.img.FillMode = canvas.ImageFillContain
+			r.img.FillMode = canvas.ImageFillContain
 		}
 		if t.sourceFrame != nil && (t.participant.HasVideo || t.participant.IsScreen) {
-			t.renderer.img.Image = t.prepareDisplayFrame(t.sourceFrame)
+			r.img.Image = t.prepareDisplayFrame(t.sourceFrame)
 		}
-		t.renderer.img.Refresh()
+		r.img.Refresh()
 	}
+	t.mu.Unlock()
 }
 
 // FitMode returns the tile's active VideoFitMode.
 func (t *CallTile) FitMode() VideoFitMode {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.fitMode
 }
 
 // SetPinned toggles the PINNED overlay badge.
 func (t *CallTile) SetPinned(pinned bool) {
+	t.mu.Lock()
 	if t.pinned == pinned {
+		t.mu.Unlock()
 		return
 	}
 	t.pinned = pinned
+	t.mu.Unlock()
 	t.Refresh()
 }
 
 // SetPeerGain updates the tile's volume pill badge (shown when remote gain != 1.0).
 func (t *CallTile) SetPeerGain(gain float64) {
+	t.mu.Lock()
 	if math.Abs(t.peerGain-gain) < 0.005 {
+		t.mu.Unlock()
 		return
 	}
 	t.peerGain = gain
+	t.mu.Unlock()
 	t.Refresh()
 }
 
@@ -229,10 +245,12 @@ func (t *CallTile) SetFrameAsync(frame image.Image) {
 	fyne.Do(func() {
 		t.frameScheduled.Store(false)
 		fp := t.pendingFrame.Swap(nil)
-		if fp == nil || *fp == nil || t.renderer == nil {
+		if fp == nil || *fp == nil {
 			return
 		}
-		if !t.participant.HasVideo && !t.participant.IsScreen {
+		t.mu.Lock()
+		if t.renderer == nil || (!t.participant.HasVideo && !t.participant.IsScreen) {
+			t.mu.Unlock()
 			return
 		}
 		t.sourceFrame = *fp
@@ -244,6 +262,7 @@ func (t *CallTile) SetFrameAsync(frame image.Image) {
 			t.renderer.avatar.Hide()
 		}
 		t.renderer.img.Refresh()
+		t.mu.Unlock()
 	})
 }
 
@@ -303,7 +322,7 @@ func (t *CallTile) prepareDisplayFrame(src image.Image) image.Image {
 	if srcW < 16 || srcH < 16 {
 		return src
 	}
-	vpW, vpH := t.currentViewportPixels(t.Size())
+	vpW, vpH := t.currentViewportPixels(t.lastSize)
 	if vpW < 16 || vpH < 16 {
 		return src
 	}
@@ -341,7 +360,7 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 	}
 	img.ScaleMode = canvas.ImageScaleFastest // GPU GL_LINEAR; eliminates CPU Catmull-Rom scaling
 
-	avatar := NewAvatarBadge(t.participant.PeerAddr, 56)
+	avatar := NewAvatarBadge(stripTilePrefix(t.participant.PeerAddr), 56)
 	name := canvas.NewText("", color.White)
 	name.TextStyle = fyne.TextStyle{Bold: true}
 	name.TextSize = 13
@@ -390,7 +409,9 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 		menuBtn: menuBtn,
 		objs:    []fyne.CanvasObject{bg, videoBg, img, avatar, pinBg, pinTxt, volBg, volTxt, menuBtn, name, status},
 	}
+	t.mu.Lock()
 	t.renderer = r
+	t.mu.Unlock()
 	r.Refresh()
 	return r
 }
@@ -412,6 +433,13 @@ type callTileRenderer struct {
 }
 
 func (r *callTileRenderer) Layout(sz fyne.Size) {
+	r.tile.mu.Lock()
+	defer r.tile.mu.Unlock()
+	r.layoutLocked(sz)
+}
+
+func (r *callTileRenderer) layoutLocked(sz fyne.Size) {
+	r.tile.lastSize = sz
 	r.bg.Move(fyne.NewPos(0, 0))
 	r.bg.Resize(sz)
 
@@ -487,6 +515,8 @@ func (r *callTileRenderer) MinSize() fyne.Size {
 }
 
 func (r *callTileRenderer) Refresh() {
+	r.tile.mu.Lock()
+	defer r.tile.mu.Unlock()
 	p := r.tile.participant
 	if p.IsSpeaking {
 		r.bg.StrokeColor = theme.Color(theme.ColorNameSuccess)
@@ -523,7 +553,7 @@ func (r *callTileRenderer) Refresh() {
 		r.img.Image = nil
 		r.videoBg.Hide()
 		r.img.Hide()
-		r.avatar.SetPeer(p.PeerAddr, p.IsSpeaking)
+		r.avatar.SetPeer(stripTilePrefix(p.PeerAddr), p.IsSpeaking)
 		r.avatar.Show()
 	}
 
@@ -552,7 +582,7 @@ func (r *callTileRenderer) Refresh() {
 		r.volTxt.Hide()
 	}
 
-	r.Layout(r.tile.Size())
+	r.layoutLocked(r.tile.Size())
 	r.bg.Refresh()
 	r.name.Refresh()
 	r.status.Refresh()
@@ -560,12 +590,19 @@ func (r *callTileRenderer) Refresh() {
 
 func (r *callTileRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *callTileRenderer) Destroy() {
-	if r.tile != nil && r.tile.renderer == r {
-		r.tile.renderer = nil
+	if r.tile != nil {
+		r.tile.mu.Lock()
+		if r.tile.renderer == r {
+			r.tile.renderer = nil
+		}
+		r.tile.mu.Unlock()
 	}
 }
 
 func formatCallMediaFlags(p store.CallParticipant) string {
+	if p.IsScreen {
+		return "SCR"
+	}
 	var flags []string
 	if p.HasAudio {
 		flags = append(flags, "MIC")
@@ -574,9 +611,6 @@ func formatCallMediaFlags(p store.CallParticipant) string {
 	}
 	if p.HasVideo {
 		flags = append(flags, "CAM")
-	}
-	if p.IsScreen {
-		flags = append(flags, "SCR")
 	}
 	return strings.Join(flags, " · ")
 }

@@ -42,6 +42,7 @@ type AppState struct {
 	messages            map[string][]MessageItem
 	peers               map[string]PeerInfo
 	profiles            map[string]UserProfileInfo
+	avatars             map[string][]byte
 	selfDisplayName     string
 	selfSessionAddr     string
 	callParticipants    map[string]CallParticipant
@@ -82,6 +83,7 @@ func NewAppState() *AppState {
 		messages:           make(map[string][]MessageItem),
 		peers:              make(map[string]PeerInfo),
 		profiles:           make(map[string]UserProfileInfo),
+		avatars:            make(map[string][]byte),
 		callParticipants:   make(map[string]CallParticipant),
 	}
 	_ = s.StatusText.Set("Disconnected")
@@ -148,8 +150,8 @@ func (s *AppState) SetSelfProfile(displayName, sessionAddr string) {
 		s.selfSessionAddr = sessionAddr
 	}
 	if s.selfDisplayName != "" {
-		if sessionAddr != "" {
-			s.profiles[sessionAddr] = UserProfileInfo{SessionPub: sessionAddr, DisplayName: s.selfDisplayName}
+		if s.selfSessionAddr != "" {
+			s.profiles[s.selfSessionAddr] = UserProfileInfo{SessionPub: s.selfSessionAddr, DisplayName: s.selfDisplayName}
 		}
 		if selfAddr, _ := s.SelfAddress.Get(); selfAddr != "" {
 			s.profiles[selfAddr] = UserProfileInfo{SessionPub: selfAddr, DisplayName: s.selfDisplayName}
@@ -166,6 +168,78 @@ func (s *AppState) SetSelfProfile(displayName, sessionAddr string) {
 	s.notify(TopicCallPeers)
 }
 
+// ClearSelfProfile resets the local display name (e.g., when switching to an Ephemeral session).
+func (s *AppState) ClearSelfProfile() {
+	s.mu.Lock()
+	s.selfDisplayName = ""
+	if s.selfSessionAddr != "" {
+		delete(s.profiles, s.selfSessionAddr)
+	}
+	if selfAddr, _ := s.SelfAddress.Get(); selfAddr != "" {
+		delete(s.profiles, selfAddr)
+	}
+	s.mu.Unlock()
+	s.notify(TopicMessages)
+	s.notify(TopicCallPeers)
+}
+
+// SetAvatarBytes caches verified avatar image bytes by SHA-256 hash.
+func (s *AppState) SetAvatarBytes(hash string, data []byte) {
+	if hash == "" || len(data) == 0 {
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	s.mu.Lock()
+	if s.avatars == nil {
+		s.avatars = make(map[string][]byte)
+	}
+	s.avatars[hash] = cp
+	s.mu.Unlock()
+	s.notify(TopicPeers)
+	s.notify(TopicMessages)
+	s.notify(TopicCallPeers)
+}
+
+// HasAvatarBytes reports whether verified avatar bytes for hash are cached locally.
+func (s *AppState) HasAvatarBytes(hash string) bool {
+	if hash == "" {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.avatars[hash]
+	s.mu.RUnlock()
+	return ok
+}
+
+// PeerProfile returns the cached UserProfileInfo for addr or masterPub, if any.
+func (s *AppState) PeerProfile(addr, masterPub string) (UserProfileInfo, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if masterPub != "" {
+		if pr, ok := s.profiles[masterPub]; ok {
+			return pr, true
+		}
+	}
+	if addr != "" {
+		if pr, ok := s.profiles[addr]; ok {
+			return pr, true
+		}
+	}
+	return UserProfileInfo{}, false
+}
+
+// ProfilesSnapshot returns a copy of all cached peer profiles.
+func (s *AppState) ProfilesSnapshot() map[string]UserProfileInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]UserProfileInfo, len(s.profiles))
+	for k, v := range s.profiles {
+		out[k] = v
+	}
+	return out
+}
+
 // SetPeerProfile records a verified peer profile in the centralized cache and backfills peers, calls, and DM titles.
 func (s *AppState) SetPeerProfile(prof UserProfileInfo, transportPub string) {
 	if prof.SessionPub == "" && prof.MasterPub == "" && transportPub == "" {
@@ -176,6 +250,33 @@ func (s *AppState) SetPeerProfile(prof UserProfileInfo, transportPub string) {
 		s.profiles = make(map[string]UserProfileInfo)
 	}
 	indexKeys := []string{prof.SessionPub, prof.MasterPub, transportPub}
+	// Cross-merge any cached fields across all indexKeys before writing back so
+	// e.g. a cached MasterPub DisplayName propagates into SessionPub/transportPub and DM titles.
+	for _, k := range indexKeys {
+		if k == "" {
+			continue
+		}
+		if existing, ok := s.profiles[k]; ok {
+			if prof.SessionPub == "" && existing.SessionPub != "" {
+				prof.SessionPub = existing.SessionPub
+			}
+			if prof.MasterPub == "" && existing.MasterPub != "" {
+				prof.MasterPub = existing.MasterPub
+			}
+			if prof.DisplayName == "" && existing.DisplayName != "" {
+				prof.DisplayName = existing.DisplayName
+			}
+			if prof.Status == "" && existing.Status != "" {
+				prof.Status = existing.Status
+			}
+			if prof.AvatarHash == "" && existing.AvatarHash != "" {
+				prof.AvatarHash = existing.AvatarHash
+			}
+			if prof.Fingerprint == "" && existing.Fingerprint != "" {
+				prof.Fingerprint = existing.Fingerprint
+			}
+		}
+	}
 	for _, k := range indexKeys {
 		if k == "" {
 			continue
@@ -335,8 +436,17 @@ func (s *AppState) SetMainRoomProperties(roomID, name, description string) {
 // StartRoom resets room-scoped collections and enters the active room state.
 func (s *AppState) StartRoom(roomID, roomKey, roomHash string, isCreator bool, epoch int) {
 	s.mu.Lock()
+	roomName := "Group Room"
+	headerTitle := "# " + ShortAddr(roomID)
+	for _, rr := range s.recentRooms {
+		if rr.RoomID == roomID && rr.Name != "" && rr.Name != ShortAddr(roomID) {
+			roomName = rr.Name
+			headerTitle = "# " + rr.Name
+			break
+		}
+	}
 	s.sessions = []ChatSession{
-		{ID: "main", Name: "Group Room", IsDM: false, RoomID: roomID, RoomKey: roomKey},
+		{ID: "main", Name: roomName, IsDM: false, RoomID: roomID, RoomKey: roomKey},
 	}
 	s.messages = map[string][]MessageItem{
 		"main": {
@@ -365,7 +475,7 @@ func (s *AppState) StartRoom(roomID, roomKey, roomHash string, isCreator bool, e
 	_ = s.ActiveEpoch.Set(epoch)
 	_ = s.PeerCount.Set(0)
 	_ = s.ActiveSessionID.Set("main")
-	_ = s.ActiveSessionTitle.Set("# " + ShortAddr(roomID))
+	_ = s.ActiveSessionTitle.Set(headerTitle)
 	_ = s.InRoom.Set(true)
 
 	s.notify(TopicSessions)
@@ -445,7 +555,7 @@ func (s *AppState) EnsureDMSession(peerAddr, roomID, roomKey string) ChatSession
 				Kind:        MessageSystem,
 				Author:      "System",
 				ShortAuthor: "System",
-				Text:        "Isolated 1:1 forward-secret DM with " + ShortAddr(peerAddr) + ".",
+				Text:        "Isolated 1:1 forward-secret DM with " + s.resolveDisplayNameLocked(peerAddr, "") + ".",
 				Timestamp:   time.Now(),
 			},
 		}

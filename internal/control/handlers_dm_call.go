@@ -9,6 +9,7 @@ import (
 
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/p2p-chat-native-client/internal/store"
+	"github.com/datf/p2p-chat-native-client/internal/ui"
 )
 
 func (s *Server) handleInvites(w http.ResponseWriter, r *http.Request) {
@@ -326,21 +327,49 @@ func (s *Server) handleCallStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCallParticipants(w http.ResponseWriter, r *http.Request) {
 	type participantDTO struct {
-		PeerAddr string `json:"peer_addr"`
-		HasAudio bool   `json:"has_audio"`
-		HasVideo bool   `json:"has_video"`
-		IsScreen bool   `json:"is_screen"`
-		HasFrame bool   `json:"has_frame"`
+		PeerAddr       string   `json:"peer_addr"`
+		DisplayName    string   `json:"display_name"`
+		HasAudio       bool     `json:"has_audio"`
+		HasVideo       bool     `json:"has_video"`
+		IsScreen       bool     `json:"is_screen"`
+		HasFrame       bool     `json:"has_frame"`
+		HasCamFrame    bool     `json:"has_cam_frame"`
+		HasScreenFrame bool     `json:"has_screen_frame"`
+		AvatarHash     string   `json:"avatar_hash,omitempty"`
+		HasAvatar      bool     `json:"has_avatar"`
+		TileIDs        []string `json:"tile_ids,omitempty"`
 	}
 	snap := s.state.CallParticipantsSnapshot()
+	views := ui.BuildCallTileViews(snap)
+	tilesByPeer := make(map[string][]string)
+	for _, tv := range views {
+		raw := tv.PeerAddr
+		if len(raw) > 4 && raw[:4] == "cam:" {
+			raw = raw[4:]
+		} else if len(raw) > 7 && raw[:7] == "screen:" {
+			raw = raw[7:]
+		}
+		tilesByPeer[raw] = append(tilesByPeer[raw], tv.PeerAddr)
+	}
 	out := make([]participantDTO, 0, len(snap))
 	for _, p := range snap {
+		pr, _ := s.state.PeerProfile(p.PeerAddr, "")
+		name := p.DisplayName
+		if pr.DisplayName != "" {
+			name = pr.DisplayName
+		}
 		out = append(out, participantDTO{
-			PeerAddr: p.PeerAddr,
-			HasAudio: p.HasAudio,
-			HasVideo: p.HasVideo,
-			IsScreen: p.IsScreen,
-			HasFrame: p.Frame != nil,
+			PeerAddr:       p.PeerAddr,
+			DisplayName:    name,
+			HasAudio:       p.HasAudio,
+			HasVideo:       p.HasVideo,
+			IsScreen:       p.IsScreen,
+			HasFrame:       p.Frame != nil || p.CamFrame != nil || p.ScreenFrame != nil,
+			HasCamFrame:    p.CamFrame != nil || (!p.IsScreen && p.Frame != nil),
+			HasScreenFrame: p.ScreenFrame != nil,
+			AvatarHash:     pr.AvatarHash,
+			HasAvatar:      pr.AvatarHash != "" && s.hasAvatar(pr.AvatarHash),
+			TileIDs:        tilesByPeer[p.PeerAddr],
 		})
 	}
 	writeJSON(w, out)

@@ -3,10 +3,17 @@ package ui
 import (
 	"math"
 	"sort"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
+
+func stripTilePrefix(addr string) string {
+	addr = strings.TrimPrefix(addr, "cam:")
+	addr = strings.TrimPrefix(addr, "screen:")
+	return addr
+}
 
 // CallLayoutMode selects between Presenter (Stage) view and proportional Grid view.
 type CallLayoutMode int
@@ -61,7 +68,9 @@ func BuildCallTileViews(participants []store.CallParticipant) []store.CallPartic
 			scrTile := p
 			scrTile.PeerAddr = "screen:" + p.PeerAddr
 			scrTile.DisplayName = name + "'s Screen"
-			scrTile.HasVideo = true
+			scrTile.HasAudio = false
+			scrTile.IsSpeaking = false
+			scrTile.HasVideo = false
 			scrTile.IsScreen = true
 			scrTile.Frame = p.ScreenFrame
 			scrTile.CamFrame = nil
@@ -94,19 +103,35 @@ func ComputeStageSelection(participants []store.CallParticipant, pinnedAddr, las
 		return StageSelection{Primary: &p, IsSinglePane: true}
 	}
 
-	// 1. Pinned participant (if still present)
+	// 1. Pinned participant (if still present; supports exact tile ID or bare peerAddr)
 	if pinnedAddr != "" {
+		pinnedIdx := -1
 		for i := range sorted {
 			if sorted[i].PeerAddr == pinnedAddr {
-				p := sorted[i]
-				strip := make([]store.CallParticipant, 0, len(sorted)-1)
-				for j := range sorted {
-					if j != i {
-						strip = append(strip, sorted[j])
+				pinnedIdx = i
+				break
+			}
+		}
+		if pinnedIdx < 0 {
+			barePinned := stripTilePrefix(pinnedAddr)
+			for i := range sorted {
+				if stripTilePrefix(sorted[i].PeerAddr) == barePinned {
+					pinnedIdx = i
+					if !sorted[i].IsScreen {
+						break // prefer cam tile when pinning by bare peerAddr
 					}
 				}
-				return StageSelection{Primary: &p, Strip: strip, ValidPinned: pinnedAddr}
 			}
+		}
+		if pinnedIdx >= 0 {
+			p := sorted[pinnedIdx]
+			strip := make([]store.CallParticipant, 0, len(sorted)-1)
+			for j := range sorted {
+				if j != pinnedIdx {
+					strip = append(strip, sorted[j])
+				}
+			}
+			return StageSelection{Primary: &p, Strip: strip, ValidPinned: pinnedAddr}
 		}
 	}
 
@@ -153,8 +178,9 @@ func pickAutoPrimaryIndex(sorted []store.CallParticipant, lastSpeakerAddr string
 		}
 	}
 	if lastSpeakerAddr != "" {
+		bareSpeaker := stripTilePrefix(lastSpeakerAddr)
 		for i, p := range sorted {
-			if !p.IsLocal && p.PeerAddr == lastSpeakerAddr {
+			if !p.IsLocal && !p.IsScreen && (p.PeerAddr == lastSpeakerAddr || stripTilePrefix(p.PeerAddr) == bareSpeaker) {
 				return i
 			}
 		}

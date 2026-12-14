@@ -167,6 +167,11 @@ func (m *Manager) ToggleScreen() error {
 	return m.updateCallMedia(cot.CallOptions{Audio: mic, Video: cam, Screen: !scr})
 }
 
+// SetCallOptions updates active call mic/cam/screen states atomically.
+func (m *Manager) SetCallOptions(opts cot.CallOptions) error {
+	return m.updateCallMedia(opts)
+}
+
 func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	m.mu.RLock()
 	scopeID := m.activeCallID
@@ -180,11 +185,32 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	}
 	selfCall := m.selfCallAddr(scopeID, isDM)
 
-	// Start screen capture BEFORE flipping ScreenEnabled or broadcasting call options
-	// so cancelling the OS screen picker leaves UI/protocol state cleanly unchanged.
+	// Mark local participant IsScreen=true right before starting capture so the very first
+	// captured frame (e.g. static PipeWire window) is not dropped by UpdateCallParticipantScreenFrame;
+	// roll back cleanly if the user cancels the OS screen picker.
 	prevScreen, _ := m.state.ScreenEnabled.Get()
+	prevAudio, _ := m.state.MicEnabled.Get()
+	prevVideo, _ := m.state.CamEnabled.Get()
 	if opts.Screen && !prevScreen {
+		m.state.UpsertCallParticipant(store.CallParticipant{
+			PeerAddr:    selfCall,
+			ShortAddr:   store.ShortAddr(selfCall),
+			DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+			IsLocal:     true,
+			HasAudio:    prevAudio,
+			HasVideo:    prevVideo,
+			IsScreen:    true,
+		})
 		if err := m.startLocalScreenCapture(scopeID, mediaTr, selfCall); err != nil {
+			m.state.UpsertCallParticipant(store.CallParticipant{
+				PeerAddr:    selfCall,
+				ShortAddr:   store.ShortAddr(selfCall),
+				DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+				IsLocal:     true,
+				HasAudio:    prevAudio,
+				HasVideo:    prevVideo,
+				IsScreen:    false,
+			})
 			return err
 		}
 		// Guard against the user leaving the call while the OS picker was open.
@@ -200,6 +226,15 @@ func (m *Manager) updateCallMedia(opts cot.CallOptions) error {
 	if err := node.UpdateCallOptions(scopeID, opts); err != nil {
 		if opts.Screen && !prevScreen {
 			m.med.StopScreenShare()
+			m.state.UpsertCallParticipant(store.CallParticipant{
+				PeerAddr:    selfCall,
+				ShortAddr:   store.ShortAddr(selfCall),
+				DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+				IsLocal:     true,
+				HasAudio:    prevAudio,
+				HasVideo:    prevVideo,
+				IsScreen:    false,
+			})
 		}
 		return err
 	}

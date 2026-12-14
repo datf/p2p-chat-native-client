@@ -463,6 +463,15 @@ func (c *VP8Codec) RequestKeyFrame() {
 	c.screenEnc.forceKF.Store(true)
 }
 
+// RequestKeyFrameForKind requests a VP8 keyframe only on the specified media encoder ("screen" vs camera).
+func (c *VP8Codec) RequestKeyFrameForKind(mediaKind string) {
+	if mediaKind == "screen" {
+		c.screenEnc.forceKF.Store(true)
+		return
+	}
+	c.camEnc.forceKF.Store(true)
+}
+
 // HasPendingScreenKeyFrame reports whether a screen keyframe has been requested (e.g. via RTCP PLI).
 func (c *VP8Codec) HasPendingScreenKeyFrame() bool {
 	return c.screenEnc.forceKF.Load()

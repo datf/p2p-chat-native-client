@@ -25,13 +25,17 @@ type Server struct {
 }
 
 type messageDTO struct {
-	ID        string `json:"id"`
-	Author    string `json:"author"`
-	Text      string `json:"text"`
-	Timestamp int64  `json:"timestamp"`
-	IsSelf    bool   `json:"is_self"`
-	Edited    bool   `json:"edited,omitempty"`
-	Deleted   bool   `json:"deleted,omitempty"`
+	ID               string `json:"id"`
+	Author           string `json:"author"`
+	AuthorName       string `json:"author_name,omitempty"`
+	AuthorMasterPub  string `json:"author_master_pub,omitempty"`
+	AuthorAvatarHash string `json:"author_avatar_hash,omitempty"`
+	AuthorHasAvatar  bool   `json:"author_has_avatar,omitempty"`
+	Text             string `json:"text"`
+	Timestamp        int64  `json:"timestamp"`
+	IsSelf           bool   `json:"is_self"`
+	Edited           bool   `json:"edited,omitempty"`
+	Deleted          bool   `json:"deleted,omitempty"`
 }
 
 type attachmentDTO struct {
@@ -114,6 +118,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Secondary WebRTC + SFrame A/V calls (group & DM)
 	mux.HandleFunc("/call/join", s.makeCallJoinHandler(false))
+	mux.HandleFunc("/call/options", s.handleCallOptions)
 	mux.HandleFunc("/call/leave", s.makeCallLeaveHandler(false))
 	mux.HandleFunc("/call/send-media", s.makeCallSendMediaHandler(false))
 	mux.HandleFunc("/call/frames", s.makeCallFramesHandler(false))
@@ -123,6 +128,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/dm/call/leave", s.makeCallLeaveHandler(true))
 	mux.HandleFunc("/dm/call/send-media", s.makeCallSendMediaHandler(true))
 	mux.HandleFunc("/dm/call/frames", s.makeCallFramesHandler(true))
+
+	// Claimed accounts, profiles, avatars & pairing
+	mux.HandleFunc("/account/claim", s.handleAccountClaim)
+	mux.HandleFunc("/account/profile", s.handleAccountProfile)
+	mux.HandleFunc("/account/avatar", s.handleAccountAvatar)
+	mux.HandleFunc("/account/pair-join", s.handleAccountPairJoin)
+	mux.HandleFunc("/account/pair-approve", s.handleAccountPairApprove)
+	mux.HandleFunc("/account/status", s.handleAccountStatus)
+	mux.HandleFunc("/profiles", s.handleProfiles)
 
 	// Debug log inspection
 	mux.HandleFunc("/debug/events", s.handleDebugEvents)

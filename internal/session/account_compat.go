@@ -213,6 +213,28 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 			Status:      prof.Status,
 			AvatarHash:  prof.AvatarHash,
 		}, transportPub)
+		if prof.AvatarHash != "" && !state.HasAvatarBytes(prof.AvatarHash) && acct != nil && acct.mgr != nil {
+			if n := acct.mgr.Node(); n != nil {
+				if _, data, ok := n.GetAvatar(prof.AvatarHash); ok && len(data) > 0 {
+					state.SetAvatarBytes(prof.AvatarHash, data)
+				} else {
+					rid := roomID
+					h := prof.AvatarHash
+					go func() { _ = n.RequestAvatar(rid, h) }()
+				}
+			}
+		}
+	})
+
+	bind("OnAvatarReady", func(in []reflect.Value) {
+		if len(in) < 3 || state == nil {
+			return
+		}
+		hash, _ := in[0].Interface().(string)
+		data, _ := in[2].Interface().([]byte)
+		if hash != "" && len(data) > 0 {
+			state.SetAvatarBytes(hash, data)
+		}
 	})
 
 	bind("OnPairingRequest", func(in []reflect.Value) {
@@ -246,6 +268,7 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 			return
 		}
 		_ = acct.UpsertAccountJSON(raw, true)
+		acct.hydrateActiveDMsAndProfile()
 		if state != nil {
 			state.PushToast("Device paired and account synced!", false)
 		}
@@ -260,6 +283,7 @@ func attachAccountHooks(hooks *cot.Hooks, state *store.AppState, acct *AccountMa
 			return
 		}
 		_ = acct.UpsertAccountJSON(raw, false)
+		acct.hydrateActiveDMsAndProfile()
 	})
 
 	bind("OnDeviceRevoked", func(in []reflect.Value) {

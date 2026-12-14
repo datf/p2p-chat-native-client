@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 
+	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 	"github.com/datf/p2p-chat-native-client/internal/vault"
 )
@@ -90,6 +91,7 @@ func (a *AccountManager) LoadStartupIdentity() (locked bool, err error) {
 	a.payload = p
 	a.locked = false
 	a.mu.Unlock()
+	a.ApplyActiveAccountToNode()
 	return false, nil
 }
 
@@ -103,7 +105,72 @@ func (a *AccountManager) UnlockVault(passphrase string) error {
 	a.payload = p
 	a.locked = false
 	a.mu.Unlock()
+	a.ApplyActiveAccountToNode()
 	return nil
+}
+
+// ApplyActiveAccountToNode loads the active claimed account (if any) into the live cot.Node,
+// sets the local display name in AppState, and hydrates all non-tombstoned SavedDMs.
+func (a *AccountManager) ApplyActiveAccountToNode() {
+	if a.mgr == nil {
+		return
+	}
+	a.mu.RLock()
+	var activeID string
+	var raw json.RawMessage
+	if a.payload != nil && a.payload.ActiveAccountID != "" {
+		activeID = a.payload.ActiveAccountID
+		raw = a.payload.Accounts[activeID]
+	}
+	a.mu.RUnlock()
+
+	if activeID == "" || len(raw) == 0 {
+		a.mgr.state.ClearSelfProfile()
+		return
+	}
+	var acct cot.StoredAccount
+	if err := json.Unmarshal(raw, &acct); err != nil {
+		return
+	}
+	a.mgr.LoadStoredAccount(&acct)
+}
+
+// hydrateActiveDMsAndProfile refreshes local display name and SavedDMs from the active vault entry
+// without reloading the full account on an already-synced node.
+func (a *AccountManager) hydrateActiveDMsAndProfile() {
+	if a.mgr == nil {
+		return
+	}
+	a.mu.RLock()
+	var raw json.RawMessage
+	if a.payload != nil && a.payload.ActiveAccountID != "" {
+		raw = a.payload.Accounts[a.payload.ActiveAccountID]
+	}
+	a.mu.RUnlock()
+	if len(raw) == 0 {
+		return
+	}
+	var acct cot.StoredAccount
+	if err := json.Unmarshal(raw, &acct); err != nil {
+		return
+	}
+	if acct.Profile != nil {
+		if acct.Profile.DisplayName != "" {
+			a.mgr.state.SetSelfProfile(acct.Profile.DisplayName, "")
+		}
+		if acct.MasterPub != "" {
+			a.mgr.state.SetPeerProfile(store.UserProfileInfo{
+				MasterPub:   acct.MasterPub,
+				DisplayName: acct.Profile.DisplayName,
+				Status:      acct.Profile.Status,
+				AvatarHash:  acct.Profile.AvatarHash,
+			}, "")
+		}
+		if acct.Profile.AvatarHash != "" && len(acct.AvatarBytes) > 0 {
+			a.mgr.state.SetAvatarBytes(acct.Profile.AvatarHash, acct.AvatarBytes)
+		}
+	}
+	a.mgr.hydrateSavedDMs(&acct)
 }
 
 // IsLocked reports whether the vault requires passphrase unlock.
@@ -313,7 +380,11 @@ func (a *AccountManager) SwitchAccount(masterPubOrEmpty string) error {
 	p := a.payload
 	a.mu.Unlock()
 
-	return a.vault.Save(p, a.vault.LockMode(), "")
+	if err := a.vault.Save(p, a.vault.LockMode(), ""); err != nil {
+		return err
+	}
+	a.ApplyActiveAccountToNode()
+	return nil
 }
 
 // ClaimCurrentSession upgrades the active ephemeral session to a persistent claimed Master account.
@@ -355,6 +426,9 @@ func (a *AccountManager) ClaimCurrentSession(deviceLabel, displayName string) (m
 	if err := a.vault.Save(p, a.vault.LockMode(), ""); err != nil {
 		return "", err
 	}
+	if displayName != "" {
+		a.mgr.state.SetSelfProfile(displayName, "")
+	}
 	return mnemonic, nil
 }
 
@@ -376,8 +450,13 @@ func (a *AccountManager) CreatePairingInvite() (uri string, err error) {
 
 // JoinWithPairingInvite joins an existing account's binary sync group via a scanned/pasted pairing URI.
 func (a *AccountManager) JoinWithPairingInvite(uriOrJSON, deviceLabel string) (sasCode string, err error) {
-	if a.mgr == nil || a.mgr.Node() == nil {
-		return "", errors.New("no active session node")
+	if a.mgr == nil {
+		return "", errors.New("no active session manager")
+	}
+	if a.mgr.Node() == nil {
+		if err := a.mgr.EnsureOverlayNode(); err != nil {
+			return "", err
+		}
 	}
 	outs, err := invokeNodeMethodJSON(a.mgr.Node(), "JoinWithPairingInvite", uriOrJSON, deviceLabel)
 	if err != nil {
@@ -396,6 +475,9 @@ func (a *AccountManager) UpdateProfile(displayName, status string) error {
 		return errors.New("no active session node")
 	}
 	_, err := invokeNodeMethodJSON(a.mgr.Node(), "SetUserProfile", displayName, status)
+	if err == nil && displayName != "" {
+		a.mgr.state.SetSelfProfile(displayName, "")
+	}
 	return err
 }
 
@@ -408,7 +490,24 @@ func (a *AccountManager) UpdateAvatar(img image.Image) error {
 	if err != nil {
 		return err
 	}
-	_, err = invokeNodeMethodJSON(a.mgr.Node(), "SetUserAvatar", mime, data)
+	outs, err := invokeNodeMethodJSON(a.mgr.Node(), "SetUserAvatar", mime, data)
+	if err == nil && len(outs) > 0 {
+		var prof struct {
+			SessionPub  string `json:"session_pub"`
+			MasterPub   string `json:"master_pub"`
+			DisplayName string `json:"display_name"`
+			AvatarHash  string `json:"avatar_hash"`
+		}
+		if json.Unmarshal(outs[0], &prof) == nil && prof.AvatarHash != "" {
+			a.mgr.state.SetAvatarBytes(prof.AvatarHash, data)
+			a.mgr.state.SetPeerProfile(store.UserProfileInfo{
+				SessionPub:  prof.SessionPub,
+				MasterPub:   prof.MasterPub,
+				DisplayName: prof.DisplayName,
+				AvatarHash:  prof.AvatarHash,
+			}, "")
+		}
+	}
 	return err
 }
 

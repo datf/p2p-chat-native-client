@@ -190,18 +190,22 @@ func (s *SidebarView) showPeerContextMenu(anchor fyne.CanvasObject, peer store.P
 // RefreshSessions updates the group room unread badge and 1:1 DM list from the sessions snapshot.
 func (s *SidebarView) RefreshSessions(sessions []store.ChatSession) {
 	dms := make([]store.ChatSession, 0, len(sessions))
+	mainName := "Group Room"
 	mainUnread := 0
 	for _, sess := range sessions {
 		if sess.IsDM {
 			dms = append(dms, sess)
 		} else if sess.ID == "main" {
+			if sess.Name != "" {
+				mainName = sess.Name
+			}
 			mainUnread = sess.UnreadCount
 		}
 	}
 	if mainUnread > 0 {
-		s.MainRoomBtn.SetText(fmt.Sprintf("# Group Room (%d)", mainUnread))
+		s.MainRoomBtn.SetText(fmt.Sprintf("# %s (%d)", mainName, mainUnread))
 	} else {
-		s.MainRoomBtn.SetText("# Group Room")
+		s.MainRoomBtn.SetText("# " + mainName)
 	}
 	s.dms = dms
 	s.DMList.Refresh()
