@@ -10,7 +10,7 @@ TARGET_GOOS ?= $(shell $(GO) env GOOS)
 TARGET_GOARCH ?= $(shell $(GO) env GOARCH)
 RELEASE_DIST := dist/release
 
-.PHONY: all build build-headless test test-short race vet fmt-check vendor-android check-android-tools package-android release-package release-bin clean
+.PHONY: all build build-headless test test-short race vet fmt-check demo demo-validate vendor-android check-android-tools package-android release-package release-bin clean
 
 all: build build-headless test-short
 
@@ -43,6 +43,13 @@ fmt-check:
 		echo "$$unformatted"; \
 		exit 1; \
 	fi
+
+## demo: capture headless Fyne screenshots and generate GitHub-ready docs/demo.svg
+demo:
+	CGO_ENABLED=1 CGO_CFLAGS_ALLOW='-fno-strict-overflow' $(GO) run ./cmd/demogen -out-dir docs
+
+demo-validate:
+	CGO_ENABLED=1 CGO_CFLAGS_ALLOW='-fno-strict-overflow' $(GO) run ./cmd/demogen -validate-only docs/demo.svg
 
 vendor-android:
 	$(GO) mod vendor

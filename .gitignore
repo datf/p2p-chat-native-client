@@ -15,3 +15,6 @@ p2p-chat-native-client-headless
 *.keystore
 *.jks
 /vendor/
+
+# Demo intermediates (only self-contained docs/demo.svg is tracked)
+docs/screenshots/

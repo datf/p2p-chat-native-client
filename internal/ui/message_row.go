@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"image/color"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
@@ -10,6 +12,12 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
+
+var e2eeLockResource = theme.NewPrimaryThemedResource(fyne.NewStaticResource("e2ee-lock.svg", []byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">`+
+		`<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>`+
+		`</svg>`,
+)))
 
 // hoverMenuButton keeps hover state synchronized with its parent MessageRowWidget
 // so moving the cursor from the message row onto the ⋮ button never flickers.
@@ -46,19 +54,25 @@ func (b *hoverMenuButton) MouseOut() {
 type MessageRowWidget struct {
 	widget.BaseWidget
 
-	authorLbl *widget.Label
-	tsLbl     *widget.Label
-	secondBtn *widget.Button
-	actionBtn *widget.Button
-	menuBtn   *hoverMenuButton
-	bodyLbl   *widget.Label
-	editEntry *ChatMultiLineEntry
-	saveBtn   *widget.Button
-	cancelBtn *widget.Button
-	editBox   *fyne.Container
-	prog      *widget.ProgressBar
-	preview   *canvas.Image
-	content   *fyne.Container
+	cardBg     *canvas.Rectangle
+	sysIcon    *widget.Icon
+	avatarImg  *canvas.Image
+	authorLbl  *widget.Label
+	claimedLbl *widget.Label
+	tsLbl      *widget.Label
+	secondBtn  *widget.Button
+	actionBtn  *widget.Button
+	menuBtn    *hoverMenuButton
+	bodyLbl    *widget.Label
+	editEntry  *ChatMultiLineEntry
+	saveBtn    *widget.Button
+	cancelBtn  *widget.Button
+	editBox    *fyne.Container
+	prog       *widget.ProgressBar
+	preview    *canvas.Image
+	topRow     *fyne.Container
+	content    *fyne.Container
+	root       *fyne.Container
 
 	mobile             bool
 	boundMsgID         string
@@ -85,7 +99,25 @@ func NewMessageRowWidget(mobile bool, onOpenMenu func(item store.MessageItem, po
 		onOpenMenu: onOpenMenu,
 	}
 
+	w.cardBg = canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xC8})
+	w.cardBg.CornerRadius = 8
+	w.cardBg.StrokeColor = color.NRGBA{R: 0x4E, G: 0xDE, B: 0xA3, A: 0x66}
+	w.cardBg.StrokeWidth = 1.2
+	w.cardBg.Hide()
+
+	w.sysIcon = widget.NewIcon(e2eeLockResource)
+	w.sysIcon.Hide()
+
+	w.avatarImg = canvas.NewImageFromImage(nil)
+	w.avatarImg.FillMode = canvas.ImageFillContain
+	w.avatarImg.ScaleMode = canvas.ImageScaleSmooth
+	w.avatarImg.SetMinSize(fyne.NewSize(20, 20))
+	w.avatarImg.Hide()
+
 	w.authorLbl = widget.NewLabelWithStyle("author", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	w.claimedLbl = widget.NewLabelWithStyle("✓ Claimed", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	w.claimedLbl.Importance = widget.SuccessImportance
+	w.claimedLbl.Hide()
 	w.tsLbl = widget.NewLabel("00:00")
 	w.bodyLbl = widget.NewLabel("message")
 	w.bodyLbl.Wrapping = fyne.TextWrapWord
@@ -129,15 +161,16 @@ func NewMessageRowWidget(mobile bool, onOpenMenu func(item store.MessageItem, po
 	w.preview.SetMinSize(fyne.NewSize(220, 140))
 	w.preview.Hide()
 
-	topRow := container.NewHBox(w.authorLbl, w.tsLbl, layout.NewSpacer(), w.secondBtn, w.actionBtn, w.menuBtn)
-	w.content = container.NewVBox(topRow, w.bodyLbl, w.editBox, w.prog, w.preview)
+	w.topRow = container.NewHBox(w.sysIcon, w.avatarImg, w.authorLbl, w.claimedLbl, w.tsLbl, layout.NewSpacer(), w.secondBtn, w.actionBtn, w.menuBtn)
+	w.content = container.NewVBox(w.topRow, w.bodyLbl, w.editBox, w.prog, w.preview)
+	w.root = container.NewStack(w.cardBg, container.NewPadded(w.content))
 	w.ExtendBaseWidget(w)
 	return w
 }
 
 // CreateRenderer implements fyne.Widget.
 func (w *MessageRowWidget) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(w.content)
+	return widget.NewSimpleRenderer(w.root)
 }
 
 // ResetHover clears hover state when widget.List recycles this row for a different message.

@@ -212,6 +212,22 @@ func (s *AppState) HasAvatarBytes(hash string) bool {
 	return ok
 }
 
+// AvatarBytes returns a copy of cached verified avatar bytes for hash, if present.
+func (s *AppState) AvatarBytes(hash string) []byte {
+	if hash == "" {
+		return nil
+	}
+	s.mu.RLock()
+	raw := s.avatars[hash]
+	s.mu.RUnlock()
+	if len(raw) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	return cp
+}
+
 // PeerProfile returns the cached UserProfileInfo for addr or masterPub, if any.
 func (s *AppState) PeerProfile(addr, masterPub string) (UserProfileInfo, bool) {
 	s.mu.RLock()
@@ -451,12 +467,12 @@ func (s *AppState) StartRoom(roomID, roomKey, roomHash string, isCreator bool, e
 	s.messages = map[string][]MessageItem{
 		"main": {
 			{
-				ID:          fmt.Sprintf("sys-e2ee-%d", time.Now().UnixNano()),
+				ID:          "system-e2ee-" + roomID,
 				ScopeID:     "main",
 				Kind:        MessageSystem,
-				Author:      "System",
-				ShortAuthor: "System",
-				Text:        "End-to-end encrypted burner room. Messages live only in peer RAM.",
+				Author:      "system",
+				ShortAuthor: "System · E2EE",
+				Text:        "Ephemeral End-to-End Encryption — Messages and media are end-to-end encrypted with ephemeral forward-secret keys. Zero persistence, zero server logs.",
 				Timestamp:   time.Now(),
 			},
 		},

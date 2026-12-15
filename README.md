@@ -2,6 +2,8 @@
 
 Native cross-platform desktop and mobile client for the **Cotilla** ephemeral, zero-knowledge P2P burner room protocol, built with **Fyne v2.8** and `github.com/datf/cotilla-protocol`.
 
+![Cotilla Native Client Demo](docs/demo.svg)
+
 ## Features
 
 - **Latest Cotilla Protocol**: Unified routed `cotilla.Packet`, HyParView overlay mesh, strict 1:1 `/ws` signaling gateway handshake (`cotillartc.DialSignalingWS`), RFC 9420 TreeKEM MLS epochs, signed expiring `ChannelInvite` links + QR codes, decentralized member eviction, and isolated 1:1 Noise_IK Direct Messages.

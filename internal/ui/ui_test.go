@@ -545,3 +545,46 @@ func TestMessageRowMenuInlineEditAndAttachParity(t *testing.T) {
 		t.Fatalf("expected OnEdit(m1, updated text), got (%q, %q)", editedID, editedText)
 	}
 }
+
+func TestInitialE2EENoticeOnRoomCreate(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+
+	win := test.NewWindow(nil)
+	defer win.Close()
+	win.Resize(fyne.NewSize(1024, 680))
+
+	st := store.NewAppState()
+	dbg := debuglog.New()
+	med := media.NewManager(true)
+	mgr := session.NewManager(st, dbg, med)
+	mgr.SetSignalingURL("")
+	defer mgr.Close()
+
+	shell := NewAppShell(app, win, st, mgr, med)
+	test.Tap(shell.Welcome.CreateBtn)
+
+	msgs := st.MessagesSnapshot("main")
+	if len(msgs) == 0 {
+		t.Fatal("expected initial E2EE system notice message in main room")
+	}
+	first := msgs[0]
+	if first.Kind != store.MessageSystem {
+		t.Fatalf("expected first message kind=MessageSystem, got %v", first.Kind)
+	}
+	if !strings.Contains(first.Text, "Ephemeral End-to-End Encryption") {
+		t.Fatalf("expected E2EE notice text, got %q", first.Text)
+	}
+	if first.ShortAuthor != "System · E2EE" {
+		t.Fatalf("expected ShortAuthor 'System · E2EE', got %q", first.ShortAuthor)
+	}
+
+	row := NewMessageRowWidget(false, nil)
+	shell.ChatFeed.bindMessageRow(0, first, row)
+	if !row.sysIcon.Visible() || !row.cardBg.Visible() {
+		t.Fatal("expected E2EE system message row to display lock icon and card background")
+	}
+	if row.menuAllowed {
+		t.Fatal("expected E2EE system message row to disallow context menu")
+	}
+}

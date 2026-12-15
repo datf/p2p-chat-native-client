@@ -1,0 +1,72 @@
+name: Demo Assets
+
+on:
+  pull_request:
+    paths:
+      - 'internal/ui/**'
+      - 'internal/store/**'
+      - 'cmd/demogen/**'
+      - 'Makefile'
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  generate-demo:
+    name: Generate & Validate Animated SVG Demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+      - name: Install Fyne & WebP dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev pkg-config libopus-dev libvpx-dev libpipewire-0.3-dev webp
+      - name: Generate screenshots and docs/demo.svg
+        run: env -u DISPLAY -u WAYLAND_DISPLAY make demo
+      - name: Validate docs/demo.svg
+        run: make demo-validate
+      - name: Upload demo artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-demo-assets
+          path: |
+            docs/demo.svg
+            docs/screenshots/*.png
+
+  open-pr:
+    name: Open PR for Updated Demo Assets
+    needs: generate-demo
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: native-demo-assets
+          path: docs
+      - name: Check for asset changes
+        id: diff
+        run: |
+          if git diff --quiet docs/demo.svg; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create Pull Request
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          commit-message: 'docs: update automated demo SVG'
+          branch: 'chore/update-demo-assets'
+          title: 'docs: update automated demo SVG'
+          body: 'Automated refresh of `docs/demo.svg` generated via `make demo`.'
+          add-paths: 'docs/demo.svg'

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -249,6 +250,10 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 	row.actionBtn.Hide()
 	row.secondBtn.Hide()
 	row.preview.Hide()
+	row.cardBg.Hide()
+	row.sysIcon.Hide()
+	row.avatarImg.Hide()
+	row.claimedLbl.Hide()
 
 	isEditing := m.ID != "" && m.ID == v.editingMsgID && m.Kind == store.MessageText && !m.Deleted && !v.locked
 	row.editing = isEditing
@@ -257,7 +262,14 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 
 	switch m.Kind {
 	case store.MessageSystem:
-		row.authorLbl.SetText("System")
+		author := m.ShortAuthor
+		if author == "" {
+			author = "System"
+		}
+		row.sysIcon.Show()
+		row.cardBg.Show()
+		row.authorLbl.Importance = widget.HighImportance
+		row.authorLbl.SetText(author)
 		row.bodyLbl.TextStyle = fyne.TextStyle{}
 		row.bodyLbl.Importance = widget.MediumImportance
 		row.bodyLbl.SetText(m.Text)
@@ -272,7 +284,9 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		if m.IsSelf {
 			author += " (You)"
 		}
+		row.authorLbl.Importance = widget.MediumImportance
 		row.authorLbl.SetText(author)
+		v.bindAuthorIdentity(m, row)
 		row.bodyLbl.TextStyle = fyne.TextStyle{}
 		row.bodyLbl.Importance = widget.MediumImportance
 		row.editBox.Hide()
@@ -347,7 +361,9 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 		if m.IsSelf {
 			author += " (You)"
 		}
+		row.authorLbl.Importance = widget.MediumImportance
 		row.authorLbl.SetText(author)
+		v.bindAuthorIdentity(m, row)
 
 		if isEditing {
 			row.bodyLbl.Hide()
@@ -392,6 +408,9 @@ func (v *ChatFeedView) bindMessageRow(rowID widget.ListItemID, m store.MessageIt
 	}
 
 	row.syncMenuBtnVisibility()
+	row.topRow.Refresh()
+	row.content.Refresh()
+	row.root.Refresh()
 	if customHeight > 0 {
 		v.MessageList.SetItemHeight(rowID, customHeight)
 	} else {
@@ -420,6 +439,53 @@ func (v *ChatFeedView) loadInlinePreview(m store.MessageItem) image.Image {
 	}
 	v.thumbMu.Lock()
 	v.thumbCache[m.FileID] = decoded
+	v.thumbMu.Unlock()
+	return decoded
+}
+
+func (v *ChatFeedView) bindAuthorIdentity(m store.MessageItem, row *MessageRowWidget) {
+	if v.state == nil {
+		return
+	}
+	var prof store.UserProfileInfo
+	var ok bool
+	if m.Author != "" || m.AuthorMasterPub != "" {
+		prof, ok = v.state.PeerProfile(m.Author, m.AuthorMasterPub)
+	}
+	isClaimed := m.AuthorMasterPub != "" || (ok && prof.MasterPub != "")
+	if isClaimed {
+		row.claimedLbl.Show()
+	}
+	if ok && prof.AvatarHash != "" {
+		if img := v.loadAvatarImage(prof.AvatarHash); img != nil {
+			row.avatarImg.Image = img
+			row.avatarImg.Show()
+			row.avatarImg.Refresh()
+		}
+	}
+}
+
+func (v *ChatFeedView) loadAvatarImage(hash string) image.Image {
+	if hash == "" || v.state == nil {
+		return nil
+	}
+	key := "avatar:" + hash
+	v.thumbMu.RLock()
+	img, ok := v.thumbCache[key]
+	v.thumbMu.RUnlock()
+	if ok {
+		return img
+	}
+	raw := v.state.AvatarBytes(hash)
+	if len(raw) == 0 {
+		return nil
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	v.thumbMu.Lock()
+	v.thumbCache[key] = decoded
 	v.thumbMu.Unlock()
 	return decoded
 }
