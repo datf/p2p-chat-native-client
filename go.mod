@@ -3,7 +3,7 @@ module github.com/datf/p2p-chat-native-client
 go 1.27.5
 
 require (
-	fyne.io/fyne/v2 v2.8.4
+	fyne.io/fyne/v2 v2.8.5
 	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4
 	github.com/coder/websocket v1.8.16
 	github.com/datf/cotilla-protocol v0.0.18
