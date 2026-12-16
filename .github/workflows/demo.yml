@@ -56,7 +56,7 @@ jobs:
       - name: Check for asset changes
         id: diff
         run: |
-          if git diff --quiet docs/demo.svg; then
+          if [ -z "$(git status --porcelain docs/demo.svg)" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
