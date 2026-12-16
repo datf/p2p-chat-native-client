@@ -132,3 +132,102 @@ func TestComputeStageSelectionFourPeers(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified %d peers", len(base))
 }
+
+func TestBuildCallTileViewsDeterministicIDASCAndSpeakingInvariance(t *testing.T) {
+	makePeers := func(danSpeaking bool, danName string) []store.CallParticipant {
+		return []store.CallParticipant{
+			{PeerAddr: "addr_dan", ShortAddr: danName, DisplayName: danName, HasAudio: true, IsSpeaking: danSpeaking},
+			{PeerAddr: "addr_alice", ShortAddr: "Alice", DisplayName: "Alice", IsLocal: true, HasAudio: true},
+			{PeerAddr: "addr_charlie", ShortAddr: "Charlie", DisplayName: "Charlie", HasAudio: true, IsScreen: true, ScreenStartedAt: 1000},
+			{PeerAddr: "addr_bob", ShortAddr: "Bob", DisplayName: "Bob", HasAudio: true, HasVideo: true, IsScreen: true, ScreenStartedAt: 2000},
+		}
+	}
+	want := []string{"cam:addr_alice", "cam:addr_bob", "screen:addr_bob", "cam:addr_charlie", "screen:addr_charlie", "cam:addr_dan"}
+	for _, tc := range []struct {
+		speaking bool
+		name     string
+	}{
+		{false, "Dan"},
+		{true, "Dan"},
+		{true, "Aaron"},
+	} {
+		tiles := BuildCallTileViews(makePeers(tc.speaking, tc.name))
+		if len(tiles) != len(want) {
+			t.Fatalf("got %d tiles, want %d", len(tiles), len(want))
+		}
+		for i, w := range want {
+			if tiles[i].PeerAddr != w {
+				t.Fatalf("speaking=%v name=%s tile[%d]=%s, want %s", tc.speaking, tc.name, i, tiles[i].PeerAddr, w)
+			}
+		}
+	}
+}
+
+func TestResolveCallLayoutPolicyAndHandleTileClick(t *testing.T) {
+	// 1:1 DM defaults to Presenter (remote cam -> remote screen -> remote cam)
+	dmPeers := []store.CallParticipant{
+		{PeerAddr: "alice", IsLocal: true},
+		{PeerAddr: "bob", IsLocal: false},
+	}
+	dmTiles := BuildCallTileViews(dmPeers)
+	res := ResolveCallLayoutPolicy(dmTiles, 2, true, ConversationLayoutState{}, "")
+	if res.EffectiveMode != CallLayoutPresenter || res.Selection.Primary == nil || res.Selection.Primary.PeerAddr != "cam:bob" {
+		t.Fatalf("1:1 DM default mismatch: mode=%v primary=%v", res.EffectiveMode, res.Selection.Primary)
+	}
+
+	dmPeers[1].IsScreen = true
+	dmPeers[1].ScreenStartedAt = 1000
+	res = ResolveCallLayoutPolicy(BuildCallTileViews(dmPeers), 2, true, res.NextState, "")
+	if res.EffectiveMode != CallLayoutPresenter || res.Selection.Primary.PeerAddr != "screen:bob" {
+		t.Fatalf("1:1 DM remote screen should take stage, got %v", res.Selection.Primary)
+	}
+
+	// 3-peer Group Call defaults to Grid
+	group3 := []store.CallParticipant{
+		{PeerAddr: "alice", IsLocal: true},
+		{PeerAddr: "bob", IsLocal: false},
+		{PeerAddr: "charlie", IsLocal: false},
+	}
+	g3Tiles := BuildCallTileViews(group3)
+	res = ResolveCallLayoutPolicy(g3Tiles, 3, false, ConversationLayoutState{}, "")
+	if res.EffectiveMode != CallLayoutGrid {
+		t.Fatalf("3-peer call should default to Grid, got %v", res.EffectiveMode)
+	}
+
+	// Click Bob in Grid -> Presenter with cam:bob pinned
+	st := HandleTileClick(res.NextState, "cam:bob", res.EffectiveMode, "", len(g3Tiles))
+	res = ResolveCallLayoutPolicy(g3Tiles, 3, false, st, "")
+	if res.EffectiveMode != CallLayoutPresenter || res.Selection.Primary.PeerAddr != "cam:bob" {
+		t.Fatalf("click in Grid should switch to Presenter on cam:bob, got mode=%v primary=%v", res.EffectiveMode, res.Selection.Primary)
+	}
+
+	// Click Charlie in strip -> switches Presenter to cam:charlie
+	st = HandleTileClick(res.NextState, "cam:charlie", res.EffectiveMode, res.Selection.Primary.PeerAddr, len(g3Tiles))
+	res = ResolveCallLayoutPolicy(g3Tiles, 3, false, st, "")
+	if res.EffectiveMode != CallLayoutPresenter || res.Selection.Primary.PeerAddr != "cam:charlie" {
+		t.Fatalf("click in strip should switch Presenter to cam:charlie, got %v", res.Selection.Primary)
+	}
+
+	// Click main stage tile cam:charlie -> returns to Grid & clears pin
+	st = HandleTileClick(res.NextState, "cam:charlie", res.EffectiveMode, res.Selection.Primary.PeerAddr, len(g3Tiles))
+	res = ResolveCallLayoutPolicy(g3Tiles, 3, false, st, "")
+	if res.EffectiveMode != CallLayoutGrid || res.NextState.PinnedViewID != "" {
+		t.Fatalf("click on main stage should return to Grid and clear pin, got mode=%v pin=%q", res.EffectiveMode, res.NextState.PinnedViewID)
+	}
+
+	// Bob starts screen share -> auto-switches to Presenter on screen:bob
+	group3[1].IsScreen = true
+	group3[1].ScreenStartedAt = 2000
+	g3ScreenTiles := BuildCallTileViews(group3)
+	res = ResolveCallLayoutPolicy(g3ScreenTiles, 3, false, res.NextState, "")
+	if res.EffectiveMode != CallLayoutPresenter || res.Selection.Primary.PeerAddr != "screen:bob" {
+		t.Fatalf("new screen share should auto-present screen:bob, got mode=%v primary=%v", res.EffectiveMode, res.Selection.Primary)
+	}
+
+	// User clicks stage to override back to Grid while screen share continues -> stays Grid
+	st = HandleTileClick(res.NextState, "screen:bob", res.EffectiveMode, res.Selection.Primary.PeerAddr, len(g3ScreenTiles))
+	res = ResolveCallLayoutPolicy(g3ScreenTiles, 3, false, st, "")
+	if res.EffectiveMode != CallLayoutGrid {
+		t.Fatalf("user Grid override during ongoing screen share must be respected, got %v", res.EffectiveMode)
+	}
+}

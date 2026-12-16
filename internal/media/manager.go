@@ -34,6 +34,7 @@ type Manager struct {
 	outputMuted      bool
 	peerGains        map[string]float64
 	lastNonZeroGains map[string]float64
+	peerKeyResolver  func(peerID string) string
 
 	videoCfg atomic.Pointer[VideoCaptureConfig]
 
@@ -296,12 +297,84 @@ func (m *Manager) IsOutputMuted() bool {
 	return m.outputMuted
 }
 
+// ResolveCanonicalVolumeKey returns "master:<masterPub>" when masterPub is known, else peerID.
+func ResolveCanonicalVolumeKey(peerID, masterPub string) string {
+	if masterPub != "" {
+		return "master:" + masterPub
+	}
+	return peerID
+}
+
+// SetPeerKeyResolver configures an optional canonical key resolver (e.g. sessionPub -> "master:<pub>").
+func (m *Manager) SetPeerKeyResolver(fn func(peerID string) string) {
+	m.mu.Lock()
+	m.peerKeyResolver = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) canonicalGainKeyLocked(peerID string) string {
+	if m.peerKeyResolver != nil {
+		if k := m.peerKeyResolver(peerID); k != "" {
+			return k
+		}
+	}
+	return peerID
+}
+
+// MigratePeerGainToMaster promotes any ephemeral peerID gain to "master:<masterPub>".
+func (m *Manager) MigratePeerGainToMaster(ephemeralIDs []string, masterPub string) {
+	if masterPub == "" {
+		return
+	}
+	masterKey := "master:" + masterPub
+	m.mu.Lock()
+	if m.peerGains == nil {
+		m.peerGains = make(map[string]float64)
+	}
+	if m.lastNonZeroGains == nil {
+		m.lastNonZeroGains = make(map[string]float64)
+	}
+	_, hasMaster := m.peerGains[masterKey]
+	migrated := false
+	for _, id := range ephemeralIDs {
+		if id == "" {
+			continue
+		}
+		if g, ok := m.peerGains[id]; ok {
+			if !hasMaster && !migrated {
+				m.peerGains[masterKey] = g
+				if g > 0 {
+					m.lastNonZeroGains[masterKey] = g
+				}
+				migrated = true
+			}
+			delete(m.peerGains, id)
+		}
+	}
+	p := m.callPlayer
+	finalGain, hasFinal := m.peerGains[masterKey]
+	m.mu.Unlock()
+	if p != nil && hasFinal {
+		for _, id := range ephemeralIDs {
+			if id != "" {
+				p.SetPeerGain(id, finalGain)
+			}
+		}
+	}
+}
+
 // GetPeerGain returns the configured gain [0.0..2.0] for peerID (default 1.0).
 func (m *Manager) GetPeerGain(peerID string) float64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if g, ok := m.peerGains[peerID]; ok {
+	key := m.canonicalGainKeyLocked(peerID)
+	if g, ok := m.peerGains[key]; ok {
 		return g
+	}
+	if key != peerID {
+		if g, ok := m.peerGains[peerID]; ok {
+			return g
+		}
 	}
 	return 1.0
 }
@@ -316,9 +389,13 @@ func (m *Manager) SetPeerGain(peerID string, gain float64) {
 	if m.lastNonZeroGains == nil {
 		m.lastNonZeroGains = make(map[string]float64)
 	}
-	m.peerGains[peerID] = clamped
+	key := m.canonicalGainKeyLocked(peerID)
+	m.peerGains[key] = clamped
 	if clamped > 0 {
-		m.lastNonZeroGains[peerID] = clamped
+		m.lastNonZeroGains[key] = clamped
+	}
+	if key != peerID {
+		delete(m.peerGains, peerID)
 	}
 	p := m.callPlayer
 	m.mu.Unlock()
@@ -336,21 +413,28 @@ func (m *Manager) TogglePeerMute(peerID string) float64 {
 	if m.lastNonZeroGains == nil {
 		m.lastNonZeroGains = make(map[string]float64)
 	}
-	cur, ok := m.peerGains[peerID]
+	key := m.canonicalGainKeyLocked(peerID)
+	cur, ok := m.peerGains[key]
+	if !ok && key != peerID {
+		cur, ok = m.peerGains[peerID]
+	}
 	if !ok {
 		cur = 1.0
 	}
 	var next float64
 	if cur > 0 {
-		m.lastNonZeroGains[peerID] = cur
+		m.lastNonZeroGains[key] = cur
 		next = 0
 	} else {
-		next = m.lastNonZeroGains[peerID]
+		next = m.lastNonZeroGains[key]
 		if next <= 0 {
 			next = 1.0
 		}
 	}
-	m.peerGains[peerID] = next
+	m.peerGains[key] = next
+	if key != peerID {
+		delete(m.peerGains, peerID)
+	}
 	p := m.callPlayer
 	m.mu.Unlock()
 	if p != nil {

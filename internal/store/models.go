@@ -117,6 +117,7 @@ type MessageItem struct {
 type CallParticipant struct {
 	PeerAddr        string
 	ShortAddr       string
+	MasterPub       string
 	DisplayName     string
 	IsLocal         bool
 	HasAudio        bool

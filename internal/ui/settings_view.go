@@ -576,6 +576,11 @@ func deviceNameByID(devs []media.DeviceInfo, id string) string {
 			return d.Name
 		}
 	}
+	for _, d := range devs {
+		if d.ID == "default" {
+			return d.Name
+		}
+	}
 	if len(devs) > 0 {
 		return devs[0].Name
 	}

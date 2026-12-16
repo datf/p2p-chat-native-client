@@ -53,32 +53,35 @@ type MediaStageView struct {
 	EpochLabel    *widget.Label
 	ScopeLabel    *widget.Label
 
-	win                fyne.Window
-	state              *store.AppState
-	cb                 MediaStageCallbacks
-	layoutMode         CallLayoutMode
-	pinnedPeerAddr     string
-	tilesMu            sync.RWMutex
-	tileFitModes       map[string]VideoFitMode
-	tiles              map[string]*CallTile
-	lastParticipants   []store.CallParticipant
-	lastLayoutSig      string
-	stageArea          *fyne.Container
-	presenterContainer *fyne.Container
-	stripRow           *fyne.Container
-	stripScroll        *container.Scroll
+	win                  fyne.Window
+	state                *store.AppState
+	cb                   MediaStageCallbacks
+	layoutMode           CallLayoutMode
+	pinnedPeerAddr       string
+	currentPrimaryTileID string
+	conversationLayouts  map[string]ConversationLayoutState
+	tilesMu              sync.RWMutex
+	tileFitModes         map[string]VideoFitMode
+	tiles                map[string]*CallTile
+	lastParticipants     []store.CallParticipant
+	lastLayoutSig        string
+	stageArea            *fyne.Container
+	presenterContainer   *fyne.Container
+	stripRow             *fyne.Container
+	stripScroll          *container.Scroll
 }
 
 // NewMediaStageView builds the A/V stage bound to store.AppState call bindings.
 func NewMediaStageView(win fyne.Window, state *store.AppState, mobile bool, cb MediaStageCallbacks) *MediaStageView {
 	v := &MediaStageView{
-		win:          win,
-		state:        state,
-		cb:           cb,
-		layoutMode:   CallLayoutPresenter,
-		tileFitModes: make(map[string]VideoFitMode),
-		tiles:        make(map[string]*CallTile),
-		Grid:         container.New(&responsiveGridLayout{gap: gridGap}),
+		win:                 win,
+		state:               state,
+		cb:                  cb,
+		layoutMode:          CallLayoutPresenter,
+		conversationLayouts: make(map[string]ConversationLayoutState),
+		tileFitModes:        make(map[string]VideoFitMode),
+		tiles:               make(map[string]*CallTile),
+		Grid:                container.New(&responsiveGridLayout{gap: gridGap}),
 	}
 
 	v.stripRow = container.New(&centeredStripLayout{gap: gridGap})
@@ -170,13 +173,55 @@ func NewMediaStageView(win fyne.Window, state *store.AppState, mobile bool, cb M
 	return v
 }
 
-// SetLayoutMode switches between Presenter (Stage) and Grid view modes.
-func (v *MediaStageView) SetLayoutMode(mode CallLayoutMode) {
-	if v.layoutMode == mode {
-		return
+func (v *MediaStageView) activeScopeKey() string {
+	if v.state != nil && v.state.CallScopeID != nil {
+		if id, err := v.state.CallScopeID.Get(); err == nil && id != "" {
+			return id
+		}
 	}
+	return "__default__"
+}
+
+func (v *MediaStageView) activeCallIsDM() bool {
+	if v.state != nil && v.state.CallIsDM != nil {
+		if isDM, err := v.state.CallIsDM.Get(); err == nil {
+			return isDM
+		}
+	}
+	return false
+}
+
+// SetLayoutMode switches between Presenter (Stage) and Grid view modes for the active conversation.
+func (v *MediaStageView) SetLayoutMode(mode CallLayoutMode) {
+	scopeKey := v.activeScopeKey()
+	cur := v.conversationLayouts[scopeKey]
+	cur.HasManualOverride = true
+	cur.ManualModeOverride = mode
+	if mode == CallLayoutGrid {
+		cur.PinnedViewID = ""
+		v.pinnedPeerAddr = ""
+	}
+	v.conversationLayouts[scopeKey] = cur
 	v.layoutMode = mode
 	v.syncLayoutButtons()
+	v.syncPinButton()
+	v.lastLayoutSig = ""
+	v.RefreshParticipants(v.lastParticipants)
+}
+
+// HandleTileClick toggles Grid <-> Presenter view when a tile is clicked.
+func (v *MediaStageView) HandleTileClick(tileID string) {
+	tileCount := len(BuildCallTileViews(v.lastParticipants))
+	scopeKey := v.activeScopeKey()
+	cur := v.conversationLayouts[scopeKey]
+	next := HandleTileClick(cur, tileID, v.layoutMode, v.currentPrimaryTileID, tileCount)
+	v.conversationLayouts[scopeKey] = next
+	v.pinnedPeerAddr = next.PinnedViewID
+	if next.HasManualOverride {
+		v.layoutMode = next.ManualModeOverride
+	}
+	v.syncLayoutButtons()
+	v.syncPinButton()
 	v.lastLayoutSig = ""
 	v.RefreshParticipants(v.lastParticipants)
 }
@@ -205,11 +250,17 @@ func (v *MediaStageView) TogglePin(peerAddr string) {
 
 // SetPinnedPeer pins peerAddr (or clears pinning when empty) and switches to Presenter mode if pinning.
 func (v *MediaStageView) SetPinnedPeer(peerAddr string) {
-	v.pinnedPeerAddr = peerAddr
-	if peerAddr != "" && v.layoutMode != CallLayoutPresenter {
+	scopeKey := v.activeScopeKey()
+	cur := v.conversationLayouts[scopeKey]
+	cur.PinnedViewID = peerAddr
+	if peerAddr != "" {
+		cur.HasManualOverride = true
+		cur.ManualModeOverride = CallLayoutPresenter
 		v.layoutMode = CallLayoutPresenter
-		v.syncLayoutButtons()
 	}
+	v.conversationLayouts[scopeKey] = cur
+	v.pinnedPeerAddr = peerAddr
+	v.syncLayoutButtons()
 	v.syncPinButton()
 	v.lastLayoutSig = ""
 	v.RefreshParticipants(v.lastParticipants)
@@ -259,9 +310,17 @@ func (v *MediaStageView) UpdateTileFrame(tileID string, frame image.Image) {
 	}
 }
 
-// ResetForLeave clears per-tile UI state (pinning and Fit/Crop overrides).
+// ResetForLeave clears transient per-call UI state (pinning, seen screens, and Fit/Crop overrides).
 func (v *MediaStageView) ResetForLeave() {
+	scopeKey := v.activeScopeKey()
+	if cur, ok := v.conversationLayouts[scopeKey]; ok {
+		cur.PinnedViewID = ""
+		cur.AutoFocusedScreenID = ""
+		cur.SeenScreenIDs = nil
+		v.conversationLayouts[scopeKey] = cur
+	}
 	v.pinnedPeerAddr = ""
+	v.currentPrimaryTileID = ""
 	v.tilesMu.Lock()
 	clear(v.tileFitModes)
 	v.tilesMu.Unlock()
@@ -294,6 +353,30 @@ func (v *MediaStageView) syncPinButton() {
 func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipant) {
 	v.lastParticipants = append(v.lastParticipants[:0], participants...)
 	tileViews := BuildCallTileViews(participants)
+	scopeKey := v.activeScopeKey()
+	lastSpeaker := ""
+	if v.state != nil {
+		lastSpeaker = v.state.LastSpeakerAddr()
+	}
+	res := ResolveCallLayoutPolicy(
+		tileViews,
+		len(participants),
+		v.activeCallIsDM(),
+		v.conversationLayouts[scopeKey],
+		lastSpeaker,
+	)
+	v.conversationLayouts[scopeKey] = res.NextState
+	modeChanged := v.layoutMode != res.EffectiveMode
+	pinChanged := v.pinnedPeerAddr != res.NextState.PinnedViewID
+	v.layoutMode = res.EffectiveMode
+	v.pinnedPeerAddr = res.NextState.PinnedViewID
+	if modeChanged {
+		v.syncLayoutButtons()
+	}
+	if pinChanged {
+		v.syncPinButton()
+	}
+
 	seen := make(map[string]bool, len(tileViews))
 	for _, tv := range tileViews {
 		seen[tv.PeerAddr] = true
@@ -322,20 +405,13 @@ func (v *MediaStageView) RefreshParticipants(participants []store.CallParticipan
 		}
 	}
 	v.tilesMu.Unlock()
-	if len(tileViews) <= 1 && v.pinnedPeerAddr != "" {
-		v.pinnedPeerAddr = ""
-		v.syncPinButton()
-	}
-	if v.pinnedPeerAddr != "" && !seen[v.pinnedPeerAddr] && !seen["cam:"+v.pinnedPeerAddr] && !seen["screen:"+v.pinnedPeerAddr] {
-		v.pinnedPeerAddr = ""
-		v.syncPinButton()
-	}
 
 	if v.layoutMode == CallLayoutGrid {
+		v.currentPrimaryTileID = ""
 		v.applyGridLayout(tileViews)
 		return
 	}
-	v.applyPresenterLayout(tileViews)
+	v.applyPresenterSelection(res.Selection)
 }
 
 func (v *MediaStageView) newWiredTile(p store.CallParticipant) *CallTile {
@@ -345,7 +421,7 @@ func (v *MediaStageView) newWiredTile(p store.CallParticipant) *CallTile {
 	}
 	addr := p.PeerAddr
 	tile.SetCallbacks(
-		func() { v.TogglePin(addr) },
+		func() { v.HandleTileClick(addr) },
 		func(pos fyne.Position) { v.openTileMenu(addr, pos) },
 	)
 	return tile
@@ -374,13 +450,9 @@ func (v *MediaStageView) applyGridLayout(participants []store.CallParticipant) {
 	v.stageArea.Refresh()
 }
 
-func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipant) {
-	lastSpeaker := ""
-	if v.state != nil {
-		lastSpeaker = v.state.LastSpeakerAddr()
-	}
-	sel := ComputeStageSelection(participants, v.pinnedPeerAddr, lastSpeaker)
+func (v *MediaStageView) applyPresenterSelection(sel StageSelection) {
 	if sel.Primary == nil {
+		v.currentPrimaryTileID = ""
 		if v.lastLayoutSig == "presenter:empty" {
 			return
 		}
@@ -392,6 +464,7 @@ func (v *MediaStageView) applyPresenterLayout(participants []store.CallParticipa
 		v.stageArea.Refresh()
 		return
 	}
+	v.currentPrimaryTileID = sel.Primary.PeerAddr
 
 	var sig strings.Builder
 	sig.WriteString("presenter:")

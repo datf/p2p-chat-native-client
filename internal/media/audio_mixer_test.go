@@ -128,3 +128,34 @@ func TestManagerPeerGainAndToggleMute(t *testing.T) {
 		t.Fatalf("reset gain = %v, want 1.0", got)
 	}
 }
+
+func TestManagerCanonicalVolumeKeyAndClaimMigration(t *testing.T) {
+	mgr := NewManager(true)
+	defer mgr.CloseAll()
+
+	knownMaster := ""
+	mgr.SetPeerKeyResolver(func(peerID string) string {
+		if knownMaster != "" && (peerID == "sess-1" || peerID == "sess-2" || peerID == "transport-1") {
+			return ResolveCanonicalVolumeKey(peerID, knownMaster)
+		}
+		return peerID
+	})
+
+	// Ephemeral session before claim
+	mgr.SetPeerGain("sess-1", 0.45)
+	if got := mgr.GetPeerGain("sess-1"); got != 0.45 {
+		t.Fatalf("ephemeral gain = %v, want 0.45", got)
+	}
+
+	// Mid-call claim binds sess-1 -> master-pub-bob
+	knownMaster = "master-pub-bob"
+	mgr.MigratePeerGainToMaster([]string{"sess-1", "transport-1"}, knownMaster)
+
+	// New session/device or DM transport for the same masterPub resolves to 0.45
+	if got := mgr.GetPeerGain("sess-2"); got != 0.45 {
+		t.Fatalf("post-claim gain via sess-2 = %v, want 0.45", got)
+	}
+	if got := mgr.GetPeerGain("transport-1"); got != 0.45 {
+		t.Fatalf("post-claim gain via transport-1 = %v, want 0.45", got)
+	}
+}
