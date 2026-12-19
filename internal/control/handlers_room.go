@@ -16,13 +16,17 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		NewIdentity bool `json:"new_identity"`
 	}
 	_ = decodeOptionalJSON(r, &body)
-	if acct := s.mgr.AccountManager(); acct != nil && acct.ActiveAccountID() != "" {
-		_ = acct.SwitchAccount("")
+	if acct := s.mgr.AccountManager(); acct != nil {
+		acct.ClearPendingPairing()
+		if acct.ActiveAccountID() != "" {
+			_ = acct.SwitchAccount("")
+		}
 	}
 	if err := s.mgr.Reset(body.NewIdentity); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.state.SetRecentRooms(nil)
 	id := s.mgr.Identity()
 	addr := ""
 	if id != nil {
@@ -85,6 +89,48 @@ func (s *Server) handleRoomLeave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"status": "left"})
+}
+
+func (s *Server) handleRoomRecent(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.state.RecentRoomsSnapshot())
+}
+
+func (s *Server) handleRoomJoinRecent(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RoomID string `json:"room_id"`
+	}
+	_ = decodeOptionalJSON(r, &body)
+	recents := s.state.RecentRoomsSnapshot()
+	if len(recents) == 0 {
+		http.Error(w, "no recent rooms available", http.StatusNotFound)
+		return
+	}
+	chosen := recents[0]
+	if body.RoomID != "" {
+		found := false
+		for _, rr := range recents {
+			if rr.RoomID == body.RoomID {
+				chosen = rr
+				found = true
+				break
+			}
+		}
+		if !found {
+			http.Error(w, "recent room not found", http.StatusNotFound)
+			return
+		}
+	}
+	if err := s.mgr.JoinRecentRoom(chosen); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	roomID, _ := s.state.RoomID.Get()
+	roomHash, _ := s.state.RoomHash.Get()
+	writeJSON(w, map[string]any{
+		"status":    "joined_recent",
+		"room_id":   roomID,
+		"room_hash": roomHash,
+	})
 }
 
 func (s *Server) handleInviteLink(w http.ResponseWriter, r *http.Request) {

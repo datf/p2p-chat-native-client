@@ -171,6 +171,24 @@ func (a *AccountManager) hydrateActiveDMsAndProfile() {
 		}
 	}
 	a.mgr.hydrateSavedDMs(&acct)
+	for _, r := range acct.SavedRooms {
+		if r.RoomID == "" || r.BootstrapKey == "" {
+			continue
+		}
+		if r.RemovedAt > 0 && r.RemovedAt >= r.JoinedAt {
+			continue
+		}
+		name := ""
+		if r.GroupProps != nil {
+			name = r.GroupProps.Name
+		}
+		a.mgr.state.AddRecentRoom(store.RecentRoom{
+			RoomID:       r.RoomID,
+			BootstrapKey: r.BootstrapKey,
+			Name:         name,
+			JoinedAt:     r.JoinedAt,
+		})
+	}
 }
 
 // IsLocked reports whether the vault requires passphrase unlock.
@@ -260,6 +278,17 @@ func (a *AccountManager) ClearPendingPairing() {
 	a.mu.Lock()
 	a.pendingPairing = nil
 	a.mu.Unlock()
+}
+
+// PendingPairing returns a copy of the current incoming pairing request, if any.
+func (a *AccountManager) PendingPairing() *PendingPairingInfo {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.pendingPairing == nil {
+		return nil
+	}
+	cp := *a.pendingPairing
+	return &cp
 }
 
 // UpsertAccountJSON stores or updates a serialized StoredAccount in the encrypted vault.

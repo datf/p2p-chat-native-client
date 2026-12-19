@@ -166,6 +166,23 @@ func parseHexColor(s string) color.RGBA {
 	return color.RGBA{R: r, G: g, B: b, A: 0xff}
 }
 
+func (s *Server) handleAccountPairCreate(w http.ResponseWriter, r *http.Request) {
+	acct := s.mgr.AccountManager()
+	if acct == nil {
+		http.Error(w, "account manager unavailable", http.StatusInternalServerError)
+		return
+	}
+	uri, err := acct.CreatePairingInvite()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"status": "pairing_created",
+		"uri":    uri,
+	})
+}
+
 func (s *Server) handleAccountPairJoin(w http.ResponseWriter, r *http.Request) {
 	acct := s.mgr.AccountManager()
 	if acct == nil {
@@ -218,9 +235,17 @@ func (s *Server) handleAccountStatus(w http.ResponseWriter, r *http.Request) {
 	acct := s.mgr.AccountManager()
 	activeID := ""
 	var devices any
+	var pendingPairing map[string]string
 	if acct != nil {
 		activeID = acct.ActiveAccountID()
 		devices = acct.KnownDevices()
+		if p := acct.PendingPairing(); p != nil {
+			pendingPairing = map[string]string{
+				"token":        p.Token,
+				"device_label": p.DeviceLabel,
+				"sas_code":     p.SASCode,
+			}
+		}
 	}
 	displayName := ""
 	avatarHash := ""
@@ -236,6 +261,7 @@ func (s *Server) handleAccountStatus(w http.ResponseWriter, r *http.Request) {
 		"avatar_hash":       avatarHash,
 		"has_avatar":        avatarHash != "" && s.hasAvatar(avatarHash),
 		"known_devices":     devices,
+		"pending_pairing":   pendingPairing,
 	})
 }
 

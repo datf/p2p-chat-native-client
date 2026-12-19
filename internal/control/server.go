@@ -89,6 +89,8 @@ func (s *Server) Handler() http.Handler {
 	// Room, MLS membership & network fault injection
 	mux.HandleFunc("/room/create", s.handleRoomCreate)
 	mux.HandleFunc("/room/join", s.handleRoomJoin)
+	mux.HandleFunc("/room/recent", s.handleRoomRecent)
+	mux.HandleFunc("/room/join-recent", s.handleRoomJoinRecent)
 	mux.HandleFunc("/room/leave", s.handleRoomLeave)
 	mux.HandleFunc("/invite-link", s.handleInviteLink)
 	mux.HandleFunc("/rotate-key", s.handleRotateKey)
@@ -133,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/account/claim", s.handleAccountClaim)
 	mux.HandleFunc("/account/profile", s.handleAccountProfile)
 	mux.HandleFunc("/account/avatar", s.handleAccountAvatar)
+	mux.HandleFunc("/account/pair-create", s.handleAccountPairCreate)
 	mux.HandleFunc("/account/pair-join", s.handleAccountPairJoin)
 	mux.HandleFunc("/account/pair-approve", s.handleAccountPairApprove)
 	mux.HandleFunc("/account/status", s.handleAccountStatus)
