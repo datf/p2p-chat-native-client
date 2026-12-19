@@ -15,10 +15,10 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
-	"image/color"
 	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/session"
+	"image/color"
 )
 
 func activeThemeSize(name fyne.ThemeSizeName, fallback float32) float32 {

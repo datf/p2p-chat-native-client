@@ -344,10 +344,10 @@ func (l *msgRowPadLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 }
 
 // MessageRowWidget renders a borderless EVA-UI chat row:
-// - System notices render as a compact inline evaui.Alert (AlertInfo).
-// - User/peer messages render a 34x34 left avatar, bold author name + muted inline
-//   timestamp above the borderless message body. Consecutive messages from the same
-//   author omit the avatar and header row so lines flow tightly beneath each other.
+//   - System notices render as a compact inline evaui.Alert (AlertInfo).
+//   - User/peer messages render a 34x34 left avatar, bold author name + muted inline
+//     timestamp above the borderless message body. Consecutive messages from the same
+//     author omit the avatar and header row so lines flow tightly beneath each other.
 type MessageRowWidget struct {
 	widget.BaseWidget
 

@@ -120,10 +120,11 @@ func (r *avatarRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *avatarRenderer) Destroy()                     {}
 
 // CallTile renders an active call participant:
-// - Camera-off / voice-only mode uses a full-bleed evaui.Card monolith tile (Speaking=Mint,
-//   Muted=Muted, Pinned=Amber, Default=Neutral) with zero redundant bottom overlay.
-// - Video / screen-share mode renders a sharp 0px-radius frame with GPU-scaled canvas.Image
-//   and a minimal bottom-left evaui.Badge.
+//   - Camera-off / voice-only mode uses a full-bleed evaui.Card monolith tile (Speaking=Mint,
+//     Muted=Muted, Pinned=Amber, Default=Neutral) with zero redundant bottom overlay.
+//   - Video / screen-share mode renders a sharp 0px-radius frame with GPU-scaled canvas.Image
+//     and a minimal bottom-left evaui.Badge.
+//
 // Both modes include a top-right compact ⋮ context menu button.
 type CallTile struct {
 	widget.BaseWidget
