@@ -13,14 +13,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/storage"
-	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/platform"
 	"github.com/datf/p2p-chat-native-client/internal/session"
@@ -30,7 +33,7 @@ import (
 const (
 	prefSeedKey          = "cotilla.identity.seed"
 	prefSignalingKey     = "cotilla.signaling.url"
-	prefDarkThemeKey     = "cotilla.theme.dark"
+	prefThemeKey         = "cotilla.theme.name"
 	prefRecentKey        = "cotilla.recent.rooms"
 	prefAudioInputKey    = "cotilla.audio.input"
 	prefAudioOutputKey   = "cotilla.audio.output"
@@ -46,14 +49,15 @@ const (
 
 // AppShellOptions configures optional runtime UI modes.
 type AppShellOptions struct {
-	ForceMobile bool
-	EnableTray  bool
-	Tray        TrayController
-	OnQuit      func()
+	ForceMobile       bool
+	EnableTray        bool
+	Tray              TrayController
+	OnQuit            func()
+	InitialInviteLink string
 }
 
 // AppShell is the top-level Fyne v2.8 UI controller wiring store.AppState and session.Manager
-// to the Welcome screen, Workspace (Sidebar + ChatFeed + MediaStage), and dialogs.
+// to the EVA-UI Welcome screen, Workspace (Sidebar + ChatFeed + MediaStage), and dialogs.
 type AppShell struct {
 	App     fyne.App
 	Win     fyne.Window
@@ -70,6 +74,10 @@ type AppShell struct {
 	rootStack            *fyne.Container
 	workspaceBox         *fyne.Container
 	mainArea             *fyne.Container
+	noGroupView          fyne.CanvasObject
+	mobileTabs           *evaui.Tabs
+	mobileCallBanner     *evaui.Panel
+	mobileCallBannerLbl  *widget.Label
 	isMobile             bool
 	enableTray           bool
 	trayActive           bool
@@ -77,7 +85,9 @@ type AppShell struct {
 	onQuit               func()
 	quitOnce             sync.Once
 	mobileCallFocused    bool
-	darkMode             bool
+	desktopCallFullFocus bool
+	claimedWorkspaceMode bool
+	themeName            string
 	notificationsEnabled bool
 	stunURLs             []string
 	lastToastID          int64
@@ -126,9 +136,7 @@ func (s *AppShell) UISnapshot() UISnapshot {
 			if s.ChatFeed.EvictBanner != nil {
 				snap.EvictBannerVisible = s.ChatFeed.EvictBanner.Visible()
 			}
-			if s.ChatFeed.EpochBadge != nil {
-				snap.EpochBadge = s.ChatFeed.EpochBadge.Text
-			}
+			snap.EpochBadge = s.ChatFeed.EpochText()
 			if s.ChatFeed.PeerBadge != nil {
 				snap.PeerBadge = s.ChatFeed.PeerBadge.Text
 			}
@@ -161,7 +169,7 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 		enableTray:           opts.EnableTray,
 		tray:                 trayCtrl,
 		onQuit:               opts.OnQuit,
-		darkMode:             true,
+		themeName:            ThemeEVAOriginal,
 		notificationsEnabled: true,
 	}
 	sh.windowFocused.Store(true)
@@ -185,7 +193,35 @@ func NewAppShellWithOptions(app fyne.App, win fyne.Window, state *store.AppState
 	sh.applyTrayBehavior()
 	sh.setupBackNavigation()
 	win.SetContent(sh.rootStack)
+
+	// Startup routing:
+	// 1. Invite link bypasses Landing immediately.
+	// 2. Claimed active account enters Main Workspace directly (with NO ACTIVE GROUP ROOM view).
+	if link := strings.TrimSpace(opts.InitialInviteLink); link != "" {
+		sh.Welcome.Root.Hide()
+		sh.workspaceBox.Show()
+		go func() {
+			if err := sh.Manager.JoinRoomFromLink(link); err != nil {
+				fyne.Do(func() {
+					sh.workspaceBox.Hide()
+					sh.Welcome.Root.Show()
+					ShowErrorDialog(sh.Win, err)
+				})
+			}
+		}()
+	} else if acctMgr := sh.Manager.AccountManager(); acctMgr != nil && acctMgr.ActiveAccountID() != "" {
+		sh.enterClaimedWorkspace()
+	}
+
 	return sh
+}
+
+func (s *AppShell) enterClaimedWorkspace() {
+	s.claimedWorkspaceMode = true
+	s.Welcome.Root.Hide()
+	s.workspaceBox.Show()
+	s.Sidebar.SetInGroupRoom(false)
+	s.refreshMainAreaLayout()
 }
 
 func (s *AppShell) initAccountStartup() {
@@ -200,7 +236,7 @@ func (s *AppShell) initAccountStartup() {
 			}
 			ShowApprovePairingDialog(s.Win, info.DeviceLabel, info.SASCode, func() {
 				if err := acctMgr.ApprovePairing(info.Token); err != nil {
-					dialog.ShowError(err, s.Win)
+					ShowErrorDialog(s.Win, err)
 				}
 				acctMgr.ClearPendingPairing()
 			}, func() {
@@ -217,6 +253,11 @@ func (s *AppShell) initAccountStartup() {
 					return err
 				}
 				s.State.PushToast("Account vault unlocked", false)
+				if acctMgr.ActiveAccountID() != "" {
+					if inRoom, _ := s.State.InRoom.Get(); !inRoom {
+						s.enterClaimedWorkspace()
+					}
+				}
 				return nil
 			}, func() {
 				_ = acctMgr.SwitchAccount("")
@@ -227,7 +268,7 @@ func (s *AppShell) initAccountStartup() {
 
 func (s *AppShell) loadPreferences() {
 	prefs := s.App.Preferences()
-	s.darkMode = prefs.BoolWithFallback(prefDarkThemeKey, true)
+	s.themeName = NormalizeThemeName(prefs.StringWithFallback(prefThemeKey, ThemeEVAOriginal))
 	s.notificationsEnabled = prefs.BoolWithFallback(prefNotificationsKey, true)
 	if !s.enableTray {
 		s.enableTray = prefs.BoolWithFallback(prefTrayEnabledKey, false)
@@ -301,11 +342,7 @@ func (s *AppShell) saveRecentRooms() {
 }
 
 func (s *AppShell) applyTheme() {
-	if s.darkMode {
-		s.App.Settings().SetTheme(NewCotillaTheme(theme.VariantDark))
-	} else {
-		s.App.Settings().SetTheme(NewCotillaTheme(theme.VariantLight))
-	}
+	s.App.Settings().SetTheme(NewAppTheme(s.themeName))
 }
 
 func (s *AppShell) quitApp() {
@@ -397,49 +434,134 @@ func (s *AppShell) notify(title, body string) {
 	s.App.SendNotification(fyne.NewNotification(title, body))
 }
 
+func (s *AppShell) buildNoGroupView() fyne.CanvasObject {
+	nameEntry := widget.NewEntry()
+	nameEntry.SetPlaceHolder("Room name (optional)")
+	createBtn := evaui.NewSolidButton("CREATE ROOM", evaui.RolePrimary, func() {
+		if err := s.Manager.CreateRoomWithProps(strings.TrimSpace(nameEntry.Text), ""); err != nil {
+			ShowErrorDialog(s.Win, err)
+		}
+	})
+	createPanel := evaui.NewPanel("CREATE GROUP ROOM", evaui.RolePrimary, container.NewVBox(nameEntry, createBtn))
+
+	joinEntry := widget.NewEntry()
+	joinEntry.SetPlaceHolder("Paste invite URL or #room=...")
+	joinBtn := evaui.NewSolidButton("JOIN ROOM", evaui.RolePrimary, func() {
+		if link := strings.TrimSpace(joinEntry.Text); link != "" {
+			if err := s.Manager.JoinRoomFromLink(link); err != nil {
+				ShowErrorDialog(s.Win, err)
+			}
+		}
+	})
+	joinBtn.Disable()
+	joinEntry.OnChanged = func(str string) {
+		if strings.TrimSpace(str) == "" {
+			joinBtn.Disable()
+		} else {
+			joinBtn.Enable()
+		}
+	}
+	joinPanel := evaui.NewPanel("JOIN EXISTING ROOM", evaui.RolePrimary, container.NewVBox(joinEntry, joinBtn))
+
+	banner := evaui.NewAlert(
+		evaui.AlertInfo,
+		"NO ACTIVE GROUP ROOM",
+		"Your claimed identity is active. Pick a saved DM from the sidebar or create/join a group room below.",
+	)
+
+	var grid fyne.CanvasObject
+	if s.isMobile {
+		grid = container.NewVBox(createPanel, joinPanel)
+	} else {
+		grid = container.NewGridWithColumns(2, createPanel, joinPanel)
+	}
+	return container.NewVScroll(container.NewPadded(container.NewVBox(banner, grid)))
+}
+
 func (s *AppShell) buildViews() {
-	s.Welcome = NewWelcomeView(
+	s.Welcome = NewWelcomeViewWithOptions(
+		s.Win,
 		s.State,
+		s.isMobile,
+		s.Manager.SignalingURL(),
 		func() {
 			if err := s.Manager.CreateRoom(); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		func(link string) {
 			if err := s.Manager.JoinRoomFromLink(link); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		func() {
-			ShowSeedImportFilePicker(s.Win, s.isMobile, func(seedHex string) {
-				if err := s.Manager.SetIdentityFromSeedHex(seedHex); err != nil {
-					dialog.ShowError(err, s.Win)
-					return
-				}
-				s.App.Preferences().SetString(prefSeedKey, seedHex)
-				s.State.PushToast("Imported identity seed", false)
-			})
+			ShowImportProfileDialog(
+				s.Win,
+				s.isMobile,
+				func() {
+					ShowSeedImportFilePicker(s.Win, s.isMobile, func(seedHex string) {
+						if err := s.Manager.SetIdentityFromSeedHex(seedHex); err != nil {
+							ShowErrorDialog(s.Win, err)
+							return
+						}
+						s.App.Preferences().SetString(prefSeedKey, seedHex)
+						s.State.PushToast("Imported identity seed", false)
+					})
+				},
+				func(uri string) (string, error) {
+					acctMgr := s.Manager.AccountManager()
+					if acctMgr == nil {
+						return "", errors.New("account vault unavailable")
+					}
+					sas, err := acctMgr.JoinWithPairingInvite(uri, "")
+					if err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("Verify this 6-digit SAS code on your existing device:\n\n%s", sas), nil
+				},
+			)
 		},
-		s.openSettings,
+		func() {
+			s.openSettings("network")
+		},
 	)
 	s.Welcome.SetOnCreateWithProps(func(name, desc string) {
 		if err := s.Manager.CreateRoomWithProps(name, desc); err != nil {
-			dialog.ShowError(err, s.Win)
+			ShowErrorDialog(s.Win, err)
 		}
 	})
 	s.Welcome.SetOnJoinRecentRoom(func(r store.RecentRoom) {
 		if err := s.Manager.JoinRecentRoom(r); err != nil {
-			dialog.ShowError(err, s.Win)
+			ShowErrorDialog(s.Win, err)
 		}
 	})
 
+	s.noGroupView = s.buildNoGroupView()
+
 	s.Sidebar = NewSidebarView(s.Win, s.State, SidebarCallbacks{
-		OnSelectSession: func(id string) { s.State.SelectSession(id) },
-		OnCloseDM:       func(peer string) { s.Manager.CloseDM(peer) },
-		OnToggleCall:    s.toggleActiveScopeCall,
+		OnSelectSession: func(id string) {
+			s.State.SelectSession(id)
+			if s.isMobile && s.mobileTabs != nil {
+				s.mobileTabs.SelectIndex(0)
+			}
+		},
+		OnCloseDM:    func(peer string) { s.Manager.CloseDM(peer) },
+		OnToggleCall: s.toggleActiveScopeCall,
+		OnFocusCall:  s.focusActiveCall,
+		OnSettings:   func() { s.openSettings("") },
+		OnCreateOrJoin: func() {
+			s.claimedWorkspaceMode = false
+			s.workspaceBox.Hide()
+			s.Welcome.Root.Show()
+		},
+		OnJoinRecentRoom: func(r store.RecentRoom) {
+			if err := s.Manager.JoinRecentRoom(r); err != nil {
+				ShowErrorDialog(s.Win, err)
+			}
+		},
 		OnStartDM: func(peer string) {
 			if err := s.Manager.StartDM(peer); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnPeerDetails: func(peer store.PeerInfo) {
@@ -485,7 +607,7 @@ func (s *AppShell) buildViews() {
 					target = peer.MasterPub
 				}
 				if err := s.Manager.EvictPeer(target, reason); err != nil {
-					dialog.ShowError(err, s.Win)
+					ShowErrorDialog(s.Win, err)
 				}
 			})
 		},
@@ -495,19 +617,19 @@ func (s *AppShell) buildViews() {
 		OnSend: func(text string) {
 			scope, _ := s.State.ActiveSessionID.Get()
 			if err := s.Manager.SendMessage(scope, text); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnEdit: func(msgID, newText string) {
 			scope, _ := s.State.ActiveSessionID.Get()
 			if err := s.Manager.EditMessage(scope, msgID, newText); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnDelete: func(msgID string) {
 			scope, _ := s.State.ActiveSessionID.Get()
 			if err := s.Manager.DeleteMessage(scope, msgID); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnCopied: func() {
@@ -516,7 +638,7 @@ func (s *AppShell) buildViews() {
 		OnAttach: s.pickAndShareAttachment,
 		OnDownload: func(fileID string) {
 			if err := s.Manager.DownloadAttachment(fileID); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnCancelDownload: func(fileID string) {
@@ -524,21 +646,94 @@ func (s *AppShell) buildViews() {
 		},
 		OnOpenFile: s.openAttachmentFile,
 		OnSaveFile: s.saveAttachmentFile,
+		OnPlayAudio: func(item store.MessageItem) {
+			data, ok := s.Manager.GetAttachmentData(item.FileID)
+			if !ok || len(data) == 0 {
+				if p := item.LocalPath; p != "" {
+					if raw, err := os.ReadFile(p); err == nil {
+						data = raw
+					}
+				}
+			}
+			if len(data) == 0 {
+				data = item.Data
+			}
+			if len(data) == 0 {
+				ShowErrorDialog(s.Win, errors.New("voice note audio data unavailable"))
+				return
+			}
+			s.ChatFeed.SetPlayingAudioFile(item.FileID)
+			if err := s.Media.PlayAudioClip(data, func() {
+				fyne.Do(func() {
+					s.ChatFeed.SetPlayingAudioFile("")
+				})
+			}); err != nil {
+				s.ChatFeed.SetPlayingAudioFile("")
+				ShowErrorDialog(s.Win, err)
+			}
+		},
+		OnStopAudio: func() {
+			s.Media.StopAudioClip()
+			s.ChatFeed.SetPlayingAudioFile("")
+		},
+		OnStartVoiceRecord: func(onLevel func(float64)) error {
+			if !platform.EnsureAudioPermission() {
+				return errors.New("microphone permission is required to record voice notes")
+			}
+			return s.Media.StartVoiceRecording(onLevel)
+		},
+		OnStopVoiceRecord: func() {
+			wav, dur, err := s.Media.StopVoiceRecording()
+			if err != nil {
+				ShowErrorDialog(s.Win, err)
+				return
+			}
+			name := fmt.Sprintf("voice-note-%s.wav", time.Now().Format("150405"))
+			s.State.PushToast(fmt.Sprintf("Sending voice note (%ds)...", max(1, int(dur.Seconds()))), false)
+			go func() {
+				if _, shareErr := s.Manager.ShareAttachment(name, "audio/wav", wav); shareErr != nil {
+					fyne.Do(func() { ShowErrorDialog(s.Win, shareErr) })
+				}
+			}()
+		},
+		OnCancelVoiceRecord: func() {
+			s.Media.CancelVoiceRecording()
+		},
 		OnInvite: func() {
 			link, err := s.Manager.GetInviteLink()
 			if err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 				return
 			}
 			ShowInviteDialog(s.Win, link)
 		},
+		OnEditGroup: func() {
+			roomID, _ := s.State.RoomID.Get()
+			curName := ""
+			curDesc := ""
+			for _, sess := range s.State.SessionsSnapshot() {
+				if sess.ID == "main" {
+					curName = sess.Name
+					curDesc = sess.Description
+					break
+				}
+			}
+			acctMgr := s.Manager.AccountManager()
+			ShowEditGroupDialog(s.Win, curName, curDesc, func(name, desc string) error {
+				if acctMgr == nil {
+					return errors.New("account manager unavailable")
+				}
+				return acctMgr.UpdateGroupProperties(roomID, name, desc)
+			})
+		},
 		OnRotateKey: func() {
 			if err := s.Manager.RotateKey(); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
-		OnCall:     s.onHeaderCallTapped,
-		OnSettings: s.openSettings,
+		OnCall:      s.onHeaderCallTapped,
+		OnFocusCall: s.focusActiveCall,
+		OnSettings:  func() { s.openSettings("") },
 		OnLeave: func() {
 			ShowLeaveConfirmDialog(s.Win, func() { _ = s.Manager.LeaveRoom() })
 		},
@@ -548,7 +743,7 @@ func (s *AppShell) buildViews() {
 		OnToggleMic: func() {
 			mic, _ := s.State.MicEnabled.Get()
 			if !mic && !platform.EnsureAudioPermission() {
-				dialog.ShowInformation("Microphone Permission", "Please grant microphone permission in Android settings to enable audio.", s.Win)
+				ShowInfoDialog(s.Win, "Microphone Permission", "Please grant microphone permission in Android settings to enable audio.")
 				return
 			}
 			_ = s.Manager.ToggleMic()
@@ -556,7 +751,7 @@ func (s *AppShell) buildViews() {
 		OnToggleCam: func() {
 			cam, _ := s.State.CamEnabled.Get()
 			if !cam && !platform.EnsureCameraPermission() {
-				dialog.ShowInformation("Camera Permission", "Please grant camera permission in Android settings to enable video.", s.Win)
+				ShowInfoDialog(s.Win, "Camera Permission", "Please grant camera permission in Android settings to enable video.")
 				return
 			}
 			_ = s.Manager.ToggleCam()
@@ -569,7 +764,7 @@ func (s *AppShell) buildViews() {
 				defer s.screenToggling.Store(false)
 				if err := s.Manager.ToggleScreen(); err != nil && !errors.Is(err, media.ErrScreenShareCancelled) {
 					fyne.Do(func() {
-						dialog.ShowError(err, s.Win)
+						ShowErrorDialog(s.Win, err)
 					})
 				}
 			}()
@@ -578,16 +773,35 @@ func (s *AppShell) buildViews() {
 			s.Media.SetOutputMuted(!s.Media.IsOutputMuted())
 			s.refreshCallControls()
 		},
-		OnAudioMenu: func(anchor fyne.CanvasObject) {
-			ShowAudioDeviceMenu(s.Win, anchor, s.Media,
+		OnDevicesMenu: func(anchor fyne.CanvasObject) {
+			screenActive, _ := s.State.ScreenEnabled.Get()
+			ShowCallDevicesMenu(
+				s.Win,
+				anchor,
+				s.Media,
+				screenActive,
+				s.isMobile,
 				func(id string) { s.App.Preferences().SetString(prefAudioInputKey, id) },
 				func(id string) { s.App.Preferences().SetString(prefAudioOutputKey, id) },
+				func(id string) { s.App.Preferences().SetString(prefVideoInputKey, id) },
+				func() {
+					if !s.screenToggling.CompareAndSwap(false, true) {
+						return
+					}
+					go func() {
+						defer s.screenToggling.Store(false)
+						if err := s.Manager.SwitchScreen(); err != nil && !errors.Is(err, media.ErrScreenShareCancelled) {
+							fyne.Do(func() {
+								ShowErrorDialog(s.Win, err)
+							})
+						}
+					}()
+				},
 			)
 		},
-		OnCameraMenu: func(anchor fyne.CanvasObject) {
-			ShowCameraDeviceMenu(s.Win, anchor, s.Media,
-				func(id string) { s.App.Preferences().SetString(prefVideoInputKey, id) },
-			)
+		OnToggleFullFocus: func(full bool) {
+			s.desktopCallFullFocus = full
+			s.refreshMainAreaLayout()
 		},
 		OnSwitchToChat: func() {
 			s.mobileCallFocused = false
@@ -617,7 +831,7 @@ func (s *AppShell) buildViews() {
 		},
 		OnStartDM: func(peer string) {
 			if err := s.Manager.StartDM(peer); err != nil {
-				dialog.ShowError(err, s.Win)
+				ShowErrorDialog(s.Win, err)
 			}
 		},
 		OnPeerDetails: func(peer store.PeerInfo) {
@@ -635,7 +849,7 @@ func (s *AppShell) buildViews() {
 					target = peer.MasterPub
 				}
 				if err := s.Manager.EvictPeer(target, reason); err != nil {
-					dialog.ShowError(err, s.Win)
+					ShowErrorDialog(s.Win, err)
 				}
 			})
 		},
@@ -643,36 +857,73 @@ func (s *AppShell) buildViews() {
 
 	s.mainArea = container.NewMax(s.ChatFeed.Root)
 	if s.isMobile {
-		tabs := container.NewAppTabs(
-			container.NewTabItemWithIcon("Chat", theme.MailComposeIcon(), s.mainArea),
-			container.NewTabItemWithIcon("Room", theme.AccountIcon(), s.Sidebar.Root),
+		s.mobileCallBannerLbl = widget.NewLabelWithStyle("IN CALL", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		returnBtn := evaui.NewSolidButton("RETURN", evaui.RoleSecondary, s.focusActiveCall)
+		returnBtn.Compact = true
+		hangBtn := evaui.NewSolidButton("HANG UP", evaui.RoleAlert, func() { _ = s.Manager.LeaveCall() })
+		hangBtn.Compact = true
+		s.mobileCallBanner = evaui.NewPanel("", evaui.RoleSecondary, container.NewBorder(
+			nil, nil,
+			s.mobileCallBannerLbl,
+			container.NewHBox(returnBtn, hangBtn),
+			layout.NewSpacer(),
+		))
+		s.mobileCallBanner.Tight = true
+		s.mobileCallBanner.Hide()
+
+		s.Sidebar.SetSharedContent(nil)
+		s.mobileTabs = evaui.NewTabs(
+			evaui.NewTabItem("CHAT", s.mainArea),
+			evaui.NewTabItem("CHANNELS", s.Sidebar.Root),
 		)
-		s.workspaceBox = container.NewMax(tabs)
+		s.mobileTabs.SetRole(evaui.RolePrimary)
+		s.mobileTabs.SetTabLocation(evaui.TabLocationTop)
+		s.workspaceBox = container.NewBorder(s.mobileCallBanner, nil, nil, nil, s.mobileTabs)
 	} else {
-		split := container.NewHSplit(s.Sidebar.Root, s.mainArea)
-		split.Offset = 0.24
-		s.workspaceBox = container.NewMax(split)
+		s.Sidebar.SetSharedContent(s.mainArea)
+		s.workspaceBox = container.NewMax(s.Sidebar.Root)
 	}
 	s.workspaceBox.Hide()
 
 	s.rootStack = container.NewStack(s.Welcome.Root, s.workspaceBox)
+	roomID, _ := s.State.RoomID.Get()
+	s.Sidebar.RefreshRecentRooms(s.State.RecentRoomsSnapshot(), roomID)
 }
 
 func (s *AppShell) bindState() {
 	s.State.InRoom.AddListener(binding.NewDataListener(func() {
 		inRoom, _ := s.State.InRoom.Get()
+		roomID, _ := s.State.RoomID.Get()
 		fyne.Do(func() {
 			if inRoom {
+				s.claimedWorkspaceMode = false
+				s.Sidebar.SetInGroupRoom(true)
+				s.Sidebar.RefreshRecentRooms(s.State.RecentRoomsSnapshot(), roomID)
 				s.Welcome.Root.Hide()
 				s.workspaceBox.Show()
+				s.refreshRoomFlags()
+				s.refreshMainAreaLayout()
 			} else {
 				s.mobileCallFocused = false
+				s.desktopCallFullFocus = false
 				if s.MediaStage != nil {
 					s.MediaStage.ResetForLeave()
 				}
-				s.workspaceBox.Hide()
-				s.Welcome.Root.Show()
+				s.Sidebar.RefreshRecentRooms(s.State.RecentRoomsSnapshot(), "")
+				if acctMgr := s.Manager.AccountManager(); acctMgr != nil && acctMgr.ActiveAccountID() != "" {
+					s.enterClaimedWorkspace()
+				} else {
+					s.workspaceBox.Hide()
+					s.Welcome.Root.Show()
+				}
 			}
+		})
+	}))
+
+	s.State.RoomID.AddListener(binding.NewDataListener(func() {
+		roomID, _ := s.State.RoomID.Get()
+		fyne.Do(func() {
+			s.Sidebar.RefreshRecentRooms(s.State.RecentRoomsSnapshot(), roomID)
 		})
 	}))
 
@@ -691,16 +942,23 @@ func (s *AppShell) bindState() {
 			// Lock out ONLY the group room ("main"); isolated 1:1 DMs remain unlocked.
 			s.ChatFeed.SetEvictedLockout(evicted && active == "main")
 			s.ChatFeed.SetAttachEnabled(active == "main" && !evicted)
+			s.Sidebar.SetActiveSession(active)
+			s.refreshRoomFlags()
+			s.refreshMainAreaLayout()
 		})
 	})
 	s.State.IsEvicted.AddListener(refreshLockout)
 	s.State.ActiveSessionID.AddListener(refreshLockout)
+	s.State.IsCreator.AddListener(binding.NewDataListener(func() {
+		fyne.Do(s.refreshRoomFlags)
+	}))
 
 	refreshCall := binding.NewDataListener(func() {
 		fyne.Do(func() {
 			joined, _ := s.State.CallJoined.Get()
 			if !joined {
 				s.mobileCallFocused = false
+				s.desktopCallFullFocus = false
 			}
 			s.refreshCallControls()
 			s.refreshMainAreaLayout()
@@ -708,6 +966,7 @@ func (s *AppShell) bindState() {
 	})
 	s.State.CallJoined.AddListener(refreshCall)
 	s.State.CallEpoch.AddListener(refreshCall)
+	s.State.CallScopeID.AddListener(refreshCall)
 	s.State.MicEnabled.AddListener(refreshCall)
 	s.State.CamEnabled.AddListener(refreshCall)
 	s.State.ScreenEnabled.AddListener(refreshCall)
@@ -727,19 +986,64 @@ func (s *AppShell) bindState() {
 	})
 }
 
+func (s *AppShell) refreshRoomFlags() {
+	inRoom, _ := s.State.InRoom.Get()
+	active, _ := s.State.ActiveSessionID.Get()
+	isCreator, _ := s.State.IsCreator.Get()
+	s.ChatFeed.SetRoomFlags(inRoom && (active == "" || active == "main"), isCreator)
+}
+
+func (s *AppShell) resolveCallChannelTitle(scopeID string, isDM bool) string {
+	if isDM {
+		for _, sess := range s.State.SessionsSnapshot() {
+			if sess.IsDM && (sess.ID == scopeID || sess.PeerAddr == scopeID) {
+				return "@ " + sess.Name
+			}
+		}
+		return "1:1 DM"
+	}
+	for _, sess := range s.State.SessionsSnapshot() {
+		if sess.ID == "main" && strings.TrimSpace(sess.Name) != "" {
+			return "# " + sess.Name
+		}
+	}
+	return "# GROUP ROOM"
+}
+
 func (s *AppShell) refreshCallControls() {
 	joined, _ := s.State.CallJoined.Get()
 	isDM, _ := s.State.CallIsDM.Get()
+	scopeID, _ := s.State.CallScopeID.Get()
 	ep, _ := s.State.CallEpoch.Get()
 	mic, _ := s.State.MicEnabled.Get()
 	cam, _ := s.State.CamEnabled.Get()
 	scr, _ := s.State.ScreenEnabled.Get()
-	s.Sidebar.SetCallActive(joined)
-	s.ChatFeed.SetCallActive(joined)
+
+	callTitle := s.resolveCallChannelTitle(scopeID, isDM)
+	s.Sidebar.SetCallStatus(joined, scopeID, callTitle)
+	s.ChatFeed.SetCallStatus(joined, callTitle)
+	s.MediaStage.SetCallChannelTitle(callTitle)
 	s.MediaStage.UpdateControls(isDM, ep, mic, cam, scr, s.Media.IsOutputMuted())
+
+	if s.isMobile && s.mobileCallBanner != nil {
+		if joined && !s.mobileCallFocused {
+			s.mobileCallBannerLbl.SetText("IN CALL // " + strings.ToUpper(callTitle))
+			s.mobileCallBanner.Show()
+		} else {
+			s.mobileCallBanner.Hide()
+		}
+	}
 }
 
 func (s *AppShell) refreshMainAreaLayout() {
+	inRoom, _ := s.State.InRoom.Get()
+	active, _ := s.State.ActiveSessionID.Get()
+	if !inRoom && s.claimedWorkspaceMode && (active == "" || active == "main") {
+		s.mainArea.Objects = []fyne.CanvasObject{s.noGroupView}
+		s.mainArea.Refresh()
+		return
+	}
+
 	joined, _ := s.State.CallJoined.Get()
 	if s.isMobile {
 		if joined && s.mobileCallFocused {
@@ -747,16 +1051,43 @@ func (s *AppShell) refreshMainAreaLayout() {
 		} else {
 			s.mainArea.Objects = []fyne.CanvasObject{s.ChatFeed.Root}
 		}
+		if s.mobileCallBanner != nil {
+			if joined && !s.mobileCallFocused {
+				s.mobileCallBanner.Show()
+			} else {
+				s.mobileCallBanner.Hide()
+			}
+		}
 	} else {
-		if joined {
+		if joined && s.desktopCallFullFocus {
+			s.mainArea.Objects = []fyne.CanvasObject{s.MediaStage.Root}
+		} else if joined {
 			split := container.NewVSplit(s.MediaStage.Root, s.ChatFeed.Root)
-			split.Offset = 0.45
+			split.Offset = 0.52
 			s.mainArea.Objects = []fyne.CanvasObject{split}
 		} else {
 			s.mainArea.Objects = []fyne.CanvasObject{s.ChatFeed.Root}
 		}
 	}
 	s.mainArea.Refresh()
+}
+
+func (s *AppShell) focusActiveCall() {
+	joined, _ := s.State.CallJoined.Get()
+	if !joined {
+		return
+	}
+	if s.isMobile {
+		s.mobileCallFocused = true
+		if s.mobileTabs != nil {
+			s.mobileTabs.SelectIndex(0)
+		}
+		s.refreshMainAreaLayout()
+		return
+	}
+	s.desktopCallFullFocus = true
+	s.MediaStage.SetFullFocus(true)
+	s.refreshMainAreaLayout()
 }
 
 func (s *AppShell) handleTopic(topic store.ChangeTopic) {
@@ -780,7 +1111,8 @@ func (s *AppShell) handleTopic(topic store.ChangeTopic) {
 	case store.TopicCallPeers:
 		s.MediaStage.RefreshParticipants(s.State.CallParticipantsSnapshot())
 	case store.TopicRecentRooms:
-		s.Welcome.RefreshRecent(s.State.RecentRoomsSnapshot())
+		roomID, _ := s.State.RoomID.Get()
+		s.Sidebar.RefreshRecentRooms(s.State.RecentRoomsSnapshot(), roomID)
 		s.saveRecentRooms()
 	case store.TopicDMInvite:
 		if inv := s.State.PendingDMInviteSnapshot(); inv != nil && inv.Invite != nil {
@@ -833,7 +1165,7 @@ func (s *AppShell) toggleActiveScopeCall() {
 		return
 	}
 	if !platform.EnsureAudioPermission() {
-		dialog.ShowInformation("Microphone Permission", "Please grant microphone permission in Android settings to join calls.", s.Win)
+		ShowInfoDialog(s.Win, "Microphone Permission", "Please grant microphone permission in Android settings to join calls.")
 		return
 	}
 	scope, _ := s.State.ActiveSessionID.Get()
@@ -843,37 +1175,48 @@ func (s *AppShell) toggleActiveScopeCall() {
 	}
 	if err := s.Manager.JoinCall(scope, isDM, cot.CallOptions{Audio: true}); err != nil {
 		s.mobileCallFocused = false
-		dialog.ShowError(err, s.Win)
+		ShowErrorDialog(s.Win, err)
 	}
 }
 
-func (s *AppShell) openSettings() {
+func (s *AppShell) openSettings(initialTab string) {
 	ShowSettingsDialog(s.Win, s.Manager, s.Media, SettingsOptions{
-		DarkMode:             s.darkMode,
+		ThemeName:            s.themeName,
 		NotificationsEnabled: s.notificationsEnabled,
 		TrayEnabled:          s.enableTray,
 		Mobile:               s.isMobile,
 		STUNURLs:             s.stunURLs,
+		InitialTab:           initialTab,
 	}, SettingsCallbacks{
 		OnSignalingChanged: func(url string) {
 			s.App.Preferences().SetString(prefSignalingKey, url)
+			if s.Welcome != nil {
+				s.Welcome.SetSignalingURL(url)
+			}
 			if inRoom, _ := s.State.InRoom.Get(); inRoom && !s.suppressModalDialogs {
-				dialog.ShowConfirm("Signaling Gateway Updated", "Reconnect the active room to the new signaling gateway now?", func(ok bool) {
-					if ok {
-						go func() {
-							_ = s.Manager.Reconnect()
-						}()
-					}
-				}, s.Win)
+				evaui.NewConfirmDialog(
+					"SIGNALING GATEWAY UPDATED",
+					"Reconnect the active room to the new signaling gateway now?",
+					"RECONNECT",
+					"LATER",
+					evaui.RoleSecondary,
+					func(ok bool) {
+						if ok {
+							go func() {
+								_ = s.Manager.Reconnect()
+							}()
+						}
+					},
+				).Show(s.Win.Canvas())
 			}
 		},
 		OnSTUNChanged: func(urls []string) {
 			s.stunURLs = append([]string(nil), urls...)
 			s.App.Preferences().SetString(prefSTUNURLsKey, strings.Join(urls, ","))
 		},
-		OnThemeChanged: func(dark bool) {
-			s.darkMode = dark
-			s.App.Preferences().SetBool(prefDarkThemeKey, dark)
+		OnThemeChanged: func(name string) {
+			s.themeName = NormalizeThemeName(name)
+			s.App.Preferences().SetString(prefThemeKey, s.themeName)
 			s.applyTheme()
 		},
 		OnIdentityChanged: func(seedHex string) {
@@ -927,7 +1270,7 @@ func (s *AppShell) shareAttachmentReader(name string, r fyne.URIReadCloser) {
 		limited := io.LimitReader(r, maxAttachmentShareBytes+1)
 		data, readErr := io.ReadAll(limited)
 		if readErr != nil {
-			fyne.Do(func() { dialog.ShowError(readErr, s.Win) })
+			fyne.Do(func() { ShowErrorDialog(s.Win, readErr) })
 			return
 		}
 		if int64(len(data)) > maxAttachmentShareBytes {
@@ -935,7 +1278,7 @@ func (s *AppShell) shareAttachmentReader(name string, r fyne.URIReadCloser) {
 			return
 		}
 		if _, shareErr := s.Manager.ShareAttachment(name, mt, data); shareErr != nil {
-			fyne.Do(func() { dialog.ShowError(shareErr, s.Win) })
+			fyne.Do(func() { ShowErrorDialog(s.Win, shareErr) })
 			return
 		}
 		s.State.PushToast(fmt.Sprintf("Shared %s (%s)", name, formatByteSize(int64(len(data)))), false)
@@ -994,7 +1337,7 @@ func (s *AppShell) shareDroppedURIs(uris []fyne.URI) {
 func (s *AppShell) pickAndShareAttachment() {
 	handleChosen := func(r fyne.URIReadCloser, err error) {
 		if err != nil {
-			dialog.ShowError(err, s.Win)
+			ShowErrorDialog(s.Win, err)
 			return
 		}
 		if r == nil {
@@ -1043,7 +1386,7 @@ func (s *AppShell) saveAttachmentFile(item store.MessageItem) {
 
 	d := dialog.NewFileSave(func(w fyne.URIWriteCloser, err error) {
 		if err != nil {
-			dialog.ShowError(err, s.Win)
+			ShowErrorDialog(s.Win, err)
 			return
 		}
 		if w == nil {
@@ -1056,14 +1399,14 @@ func (s *AppShell) saveAttachmentFile(item store.MessageItem) {
 				if openErr == nil {
 					defer src.Close()
 					if _, copyErr := io.Copy(w, src); copyErr != nil {
-						fyne.Do(func() { dialog.ShowError(copyErr, s.Win) })
+						fyne.Do(func() { ShowErrorDialog(s.Win, copyErr) })
 					}
 					return
 				}
 			}
 			if len(fallbackData) > 0 {
 				if _, writeErr := w.Write(fallbackData); writeErr != nil {
-					fyne.Do(func() { dialog.ShowError(writeErr, s.Win) })
+					fyne.Do(func() { ShowErrorDialog(s.Win, writeErr) })
 				}
 			}
 		}()

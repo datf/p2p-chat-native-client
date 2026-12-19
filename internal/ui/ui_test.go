@@ -12,6 +12,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/session"
@@ -45,6 +46,10 @@ func TestHeadlessUIWelcomeWorkspaceChatEvictionAndDebug(t *testing.T) {
 	test.Tap(shell.Welcome.CreateBtn)
 	if inRoom, _ := st.InRoom.Get(); !inRoom {
 		t.Fatal("expected InRoom=true after tapping Create Burner Room")
+	}
+	if !shell.ChatFeed.Root.Visible() || shell.ChatFeed.Root.Size().Width < 400 || shell.ChatFeed.Root.Size().Height < 300 {
+		t.Fatalf("expected ChatFeed pane to be visible and sized inside desktop workspace Tabs, visible=%v size=%v",
+			shell.ChatFeed.Root.Visible(), shell.ChatFeed.Root.Size())
 	}
 
 	// 3. Type and send a chat message.
@@ -202,20 +207,31 @@ func TestSTUNValidationSeedParsingComposerAndMobileLayout(t *testing.T) {
 	shell.SetSuppressModalDialogs(true)
 	test.Tap(shell.Welcome.CreateBtn)
 
-	// Switch to DM and receive a group room message -> MainRoomBtn shows unread count.
+	// Switch to DM and receive a group room message -> group room tab shows unread badge & highlight.
 	st.EnsureDMSession("peer-alice-1234", "dm-1", "k")
 	st.SelectSession("peer-alice-1234")
 	st.AppendMessage(store.MessageItem{ID: "m1", ScopeID: "main", Kind: store.MessageText, Author: "peer-alice-1234", ShortAuthor: "peer-ali", Text: "hi"})
 	time.Sleep(30 * time.Millisecond)
-	if !strings.Contains(shell.Sidebar.MainRoomBtn.Text, "(1)") {
-		t.Fatalf("expected group room unread badge, got %q", shell.Sidebar.MainRoomBtn.Text)
+	var mainTab *evaui.TabItem
+	for _, it := range shell.Sidebar.ChannelTabs.Items {
+		if it != nil && !it.IsHeading && strings.HasPrefix(it.Text, "# ") {
+			mainTab = it
+			break
+		}
+	}
+	if mainTab == nil || !mainTab.Highlight {
+		t.Fatalf("expected group room tab to be highlighted with unread count, got %+v", mainTab)
+	}
+	unreadBadge, ok := mainTab.Trailing.(*evaui.Badge)
+	if !ok || unreadBadge.Text != "1" {
+		t.Fatalf("expected group room unread badge '1', got %T (%+v)", mainTab.Trailing, mainTab.Trailing)
 	}
 
-	// Simulate call active on mobile: switching to chat updates CallBtn to "Return to Call".
+	// Simulate call active on mobile: switching to chat updates CallBtn to "RETURN TO CALL".
 	_ = st.CallJoined.Set(true)
 	time.Sleep(30 * time.Millisecond)
-	if shell.ChatFeed.CallBtn.Text != "Return to Call" {
-		t.Fatalf("expected mobile CallBtn to say 'Return to Call', got %q", shell.ChatFeed.CallBtn.Text)
+	if shell.ChatFeed.CallBtn.Label != "RETURN TO CALL" {
+		t.Fatalf("expected mobile CallBtn to say 'RETURN TO CALL', got %q", shell.ChatFeed.CallBtn.Label)
 	}
 }
 
@@ -231,11 +247,11 @@ func TestCallTileHidesImageAndShowsAvatarOnCameraOff(t *testing.T) {
 		Frame:    frame,
 	})
 	renderer := tile.CreateRenderer().(*callTileRenderer)
-	if !renderer.img.Visible() || renderer.avatar.Visible() {
-		t.Fatal("expected video image visible and avatar hidden when HasVideo=true && Frame!=nil")
+	if !renderer.img.Visible() || renderer.card.Visible() {
+		t.Fatal("expected video image visible and monolith card hidden when HasVideo=true && Frame!=nil")
 	}
 
-	// Even if a stale Frame reference were passed with HasVideo=false, renderer must hide img and show avatar.
+	// Even if a stale Frame reference were passed with HasVideo=false, renderer must hide img and show monolith card.
 	tile.SetParticipant(store.CallParticipant{
 		PeerAddr: "peer-video-1",
 		HasAudio: true,
@@ -244,8 +260,8 @@ func TestCallTileHidesImageAndShowsAvatarOnCameraOff(t *testing.T) {
 		Frame:    frame,
 	})
 	renderer.Refresh()
-	if renderer.img.Visible() || renderer.img.Image != nil || !renderer.avatar.Visible() {
-		t.Fatal("expected video image hidden/cleared and avatar visible when camera is off")
+	if renderer.img.Visible() || renderer.img.Image != nil || !renderer.card.Visible() {
+		t.Fatal("expected video image hidden/cleared and monolith card visible when camera is off")
 	}
 }
 
@@ -581,8 +597,8 @@ func TestInitialE2EENoticeOnRoomCreate(t *testing.T) {
 
 	row := NewMessageRowWidget(false, nil)
 	shell.ChatFeed.bindMessageRow(0, first, row)
-	if !row.sysIcon.Visible() || !row.cardBg.Visible() {
-		t.Fatal("expected E2EE system message row to display lock icon and card background")
+	if !row.sysAlert.Visible() || row.userBox.Visible() {
+		t.Fatal("expected E2EE system message row to display evaui.AlertInfo and hide user bubble chrome")
 	}
 	if row.menuAllowed {
 		t.Fatal("expected E2EE system message row to disallow context menu")

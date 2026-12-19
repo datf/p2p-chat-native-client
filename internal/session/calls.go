@@ -167,6 +167,46 @@ func (m *Manager) ToggleScreen() error {
 	return m.updateCallMedia(cot.CallOptions{Audio: mic, Video: cam, Screen: !scr})
 }
 
+// SwitchScreen stops the active screen share and re-opens the OS screen/window picker
+// without leaving the call or interrupting audio/camera streams.
+func (m *Manager) SwitchScreen() error {
+	m.mu.RLock()
+	scopeID := m.activeCallID
+	isDM := m.activeCallDM
+	node := m.node
+	mediaTr := m.mediaTr
+	id := m.id
+	m.mu.RUnlock()
+	if scopeID == "" || node == nil || id == nil {
+		return errors.New("not in an active call")
+	}
+	scr, _ := m.state.ScreenEnabled.Get()
+	if !scr {
+		return m.ToggleScreen()
+	}
+
+	mic, _ := m.state.MicEnabled.Get()
+	cam, _ := m.state.CamEnabled.Get()
+	selfCall := m.selfCallAddr(scopeID, isDM)
+
+	m.med.StopScreenShare()
+	if err := m.startLocalScreenCapture(scopeID, mediaTr, selfCall); err != nil {
+		_ = m.state.ScreenEnabled.Set(false)
+		m.state.UpsertCallParticipant(store.CallParticipant{
+			PeerAddr:    selfCall,
+			ShortAddr:   store.ShortAddr(selfCall),
+			DisplayName: m.state.ResolveDisplayName(selfCall, ""),
+			IsLocal:     true,
+			HasAudio:    mic,
+			HasVideo:    cam,
+			IsScreen:    false,
+		})
+		_ = node.UpdateCallOptions(scopeID, cot.CallOptions{Audio: mic, Video: cam, Screen: false})
+		return err
+	}
+	return nil
+}
+
 // SetCallOptions updates active call mic/cam/screen states atomically.
 func (m *Manager) SetCallOptions(opts cot.CallOptions) error {
 	return m.updateCallMedia(opts)

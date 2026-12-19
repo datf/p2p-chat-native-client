@@ -1,47 +1,65 @@
 package ui
 
 import (
-	"fmt"
+	"image/color"
+	"net/url"
 	"strings"
-	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
-// WelcomeView renders the onboarding screen: Create Burner Room, Join via Invite Link/Hash,
-// Recent Spaces list, and Settings trigger.
+// WelcomeView renders the EVA-UI Landing screen: Create Ephemeral Room, Join Existing Room,
+// Signaling & Settings, and Import Profile.
 type WelcomeView struct {
 	Root              fyne.CanvasObject
 	RoomNameEntry     *widget.Entry
 	RoomDescEntry     *widget.Entry
-	CreateBtn         *widget.Button
+	CreateBtn         *evaui.Button
 	JoinEntry         *widget.Entry
-	JoinBtn           *widget.Button
-	ImportBtn         *widget.Button
-	SettingsBtn       *widget.Button
-	RecentList        *widget.List
-	recent            []store.RecentRoom
-	onJoinRecent      func(link string)
-	onJoinRecentRoom  func(r store.RecentRoom)
+	JoinBtn           *evaui.Button
+	ImportBtn         *evaui.Button
+	SettingsBtn       *evaui.Button
+	IdentityBadge     *evaui.Badge
+	SignalingBadge    *evaui.Badge
 	onCreateWithProps func(name, desc string)
 }
 
-// SetOnJoinRecentRoom registers a handler invoked when the user clicks a Recent Space entry.
-func (v *WelcomeView) SetOnJoinRecentRoom(fn func(r store.RecentRoom)) {
-	v.onJoinRecentRoom = fn
-}
+// SetOnJoinRecentRoom is kept for compatibility; recent rooms now live in the sidebar.
+func (v *WelcomeView) SetOnJoinRecentRoom(_ func(r store.RecentRoom)) {}
 
 // SetOnCreateWithProps registers a handler invoked with optional room name & description.
 func (v *WelcomeView) SetOnCreateWithProps(fn func(name, desc string)) {
 	v.onCreateWithProps = fn
 }
 
-// NewWelcomeView builds the Welcome screen bound to state and callbacks.
+// SetSignalingURL updates the top-strip signaling status badge.
+func (v *WelcomeView) SetSignalingURL(rawURL string) {
+	if v.SignalingBadge == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		v.SignalingBadge.SetVariant(evaui.BadgeEmergency)
+		v.SignalingBadge.SetText("NO SIGNALING")
+		return
+	}
+	label := trimmed
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		label = "SIG // " + strings.ToUpper(u.Host)
+	}
+	v.SignalingBadge.SetVariant(evaui.BadgeMint)
+	v.SignalingBadge.SetText(label)
+}
+
+// NewWelcomeView builds the desktop Welcome screen bound to state and callbacks.
 func NewWelcomeView(
 	state *store.AppState,
 	onCreate func(),
@@ -49,31 +67,87 @@ func NewWelcomeView(
 	onImportSeed func(),
 	onSettings func(),
 ) *WelcomeView {
-	v := &WelcomeView{
-		onJoinRecent: onJoin,
+	return NewWelcomeViewWithOptions(nil, state, false, "", onCreate, onJoin, onImportSeed, onSettings)
+}
+
+// NewWelcomeViewWithOptions builds the responsive EVA-UI Landing screen for desktop or mobile.
+func NewWelcomeViewWithOptions(
+	win fyne.Window,
+	state *store.AppState,
+	mobile bool,
+	signalingURL string,
+	onCreate func(),
+	onJoin func(link string),
+	onImport func(),
+	onSettings func(),
+) *WelcomeView {
+	v := &WelcomeView{}
+
+	// --- Top Brand Header (box-free with horizontal separator) ---
+	titleTxt := canvas.NewText("COTILLA", evaui.RoleColor(nil, evaui.RolePrimary))
+	titleTxt.TextStyle = fyne.TextStyle{Bold: true}
+	titleTxt.TextSize = activeThemeSize(theme.SizeNameHeadingText, 24) * 1.4
+
+	tagline := canvas.NewText("ZERO-KNOWLEDGE P2P BURNER ROOMS · MLS + SFRAME", evaui.Color(nil, evaui.ColorNameMuted))
+	tagline.TextSize = activeThemeSize(theme.SizeNameText, 14)
+
+	v.IdentityBadge = evaui.NewBadge("ID // --------", evaui.BadgeMonolith)
+	v.IdentityBadge.CutCorners = evaui.CornerTopRight
+	v.IdentityBadge.OnTapped = func() {
+		if win != nil {
+			if addr, err := state.SelfAddress.Get(); err == nil && addr != "" {
+				win.Clipboard().SetContent(addr)
+				state.PushToast("Copied identity key", false)
+			}
+		}
 	}
+	syncID := func() {
+		short, _ := state.SelfShort.Get()
+		if short == "" {
+			short = "--------"
+		}
+		v.IdentityBadge.SetText("ID // " + strings.ToUpper(short))
+	}
+	syncID()
+	state.SelfShort.AddListener(binding.NewDataListener(func() {
+		fyne.Do(syncID)
+	}))
 
-	title := widget.NewLabelWithStyle("Cotilla", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-	subtitle := widget.NewLabelWithStyle(
-		"Ephemeral, zero-knowledge P2P burner rooms with MLS & SFrame A/V.",
-		fyne.TextAlignCenter,
-		fyne.TextStyle{Italic: true},
-	)
-	subtitle.Wrapping = fyne.TextWrapWord
+	v.SignalingBadge = evaui.NewBadge("NO SIGNALING", evaui.BadgeEmergency)
+	v.SignalingBadge.CutCorners = evaui.CornerTopLeft
+	v.SetSignalingURL(signalingURL)
 
-	idLabel := widget.NewLabelWithData(state.SelfShort)
-	idRow := container.NewHBox(
-		layout.NewSpacer(),
-		widget.NewLabel("Identity:"),
-		idLabel,
-		layout.NewSpacer(),
-	)
+	var topStrip fyne.CanvasObject
+	if mobile {
+		topStrip = container.NewVBox(
+			container.NewBorder(nil, nil, titleTxt, v.IdentityBadge),
+			container.NewHBox(v.SignalingBadge),
+			tagline,
+		)
+	} else {
+		leftBrand := container.NewVBox(titleTxt, tagline)
+		rightBadges := container.NewHBox(v.IdentityBadge, v.SignalingBadge)
+		topStrip = container.NewBorder(nil, nil, leftBrand, container.NewCenter(rightBadges))
+	}
+	header := newOpaqueChrome(container.NewVBox(
+		container.NewPadded(topStrip),
+		NewRule(),
+	))
+
+	// --- Section 1: Create Ephemeral Room ---
+	createHeading := canvas.NewText("CREATE EPHEMERAL ROOM", color.White)
+	createHeading.TextStyle = fyne.TextStyle{Bold: true}
+	createHeading.TextSize = activeThemeSize(theme.SizeNameHeadingText, 24) * 1.1
+
+	ephemeralHint := canvas.NewText("No account needed — keys live in RAM.", evaui.Color(nil, evaui.ColorNameMuted))
+	ephemeralHint.TextSize = activeThemeSize(theme.SizeNameText, 14)
 
 	v.RoomNameEntry = widget.NewEntry()
-	v.RoomNameEntry.SetPlaceHolder("Optional space name (e.g., Design Sync)")
+	v.RoomNameEntry.SetPlaceHolder("Room name (optional)")
 	v.RoomDescEntry = widget.NewEntry()
-	v.RoomDescEntry.SetPlaceHolder("Optional description")
-	v.CreateBtn = widget.NewButtonWithIcon("Create Burner Room", theme.ContentAddIcon(), func() {
+	v.RoomDescEntry.SetPlaceHolder("Description (optional)")
+
+	v.CreateBtn = evaui.NewSolidButton("CREATE ROOM", evaui.RolePrimary, func() {
 		name := strings.TrimSpace(v.RoomNameEntry.Text)
 		desc := strings.TrimSpace(v.RoomDescEntry.Text)
 		if v.onCreateWithProps != nil {
@@ -82,103 +156,119 @@ func NewWelcomeView(
 			onCreate()
 		}
 	})
-	v.CreateBtn.Importance = widget.HighImportance
+
+	createFields := newTwoColFields(
+		mobile,
+		container.NewVBox(newFieldLegend("ROOM NAME (OPTIONAL)"), v.RoomNameEntry),
+		container.NewVBox(newFieldLegend("DESCRIPTION (OPTIONAL)"), v.RoomDescEntry),
+	)
+	var createActionRow fyne.CanvasObject
+	if mobile {
+		createActionRow = v.CreateBtn
+	} else {
+		createActionRow = container.NewHBox(v.CreateBtn, layout.NewSpacer())
+	}
+	createSection := container.NewVBox(
+		createHeading,
+		ephemeralHint,
+		newSettingsSpacer(8),
+		createFields,
+		newSettingsSpacer(6),
+		createActionRow,
+	)
+
+	// --- Section 2: Join Existing Room ---
+	joinHeading := canvas.NewText("JOIN EXISTING ROOM", color.White)
+	joinHeading.TextStyle = fyne.TextStyle{Bold: true}
+	joinHeading.TextSize = activeThemeSize(theme.SizeNameHeadingText, 24) * 1.1
+
+	joinHint := canvas.NewText("Enter a signed #room=... link or cotilla:// invite URI.", evaui.Color(nil, evaui.ColorNameMuted))
+	joinHint.TextSize = activeThemeSize(theme.SizeNameText, 14)
 
 	v.JoinEntry = widget.NewEntry()
 	v.JoinEntry.SetPlaceHolder("Paste invite URL or #room=...&key=...&sig=...")
-	v.JoinBtn = widget.NewButtonWithIcon("Join Room", theme.LoginIcon(), func() {
+	v.JoinBtn = evaui.NewSolidButton("JOIN ROOM", evaui.RolePrimary, func() {
 		link := strings.TrimSpace(v.JoinEntry.Text)
 		if link != "" && onJoin != nil {
 			onJoin(link)
 		}
 	})
+	v.JoinBtn.Disable()
+
+	syncJoinBtn := func(s string) {
+		if strings.TrimSpace(s) == "" {
+			v.JoinBtn.Disable()
+		} else {
+			v.JoinBtn.Enable()
+		}
+	}
+	v.JoinEntry.OnChanged = syncJoinBtn
 	v.JoinEntry.OnSubmitted = func(text string) {
 		if strings.TrimSpace(text) != "" && onJoin != nil {
 			onJoin(strings.TrimSpace(text))
 		}
 	}
 
-	v.ImportBtn = widget.NewButtonWithIcon("Import Seed", theme.FolderOpenIcon(), onImportSeed)
-	v.SettingsBtn = widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), onSettings)
-
-	v.RecentList = widget.NewList(
-		func() int { return len(v.recent) },
-		func() fyne.CanvasObject {
-			return container.NewBorder(nil, nil,
-				widget.NewIcon(theme.HistoryIcon()),
-				widget.NewLabel(""),
-				widget.NewLabel("Room"),
-			)
-		},
-		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			if id < 0 || id >= len(v.recent) {
-				return
-			}
-			r := v.recent[id]
-			c := obj.(*fyne.Container)
-			titleLbl := c.Objects[0].(*widget.Label)
-			timeLbl := c.Objects[2].(*widget.Label)
-			titleLbl.SetText("# " + r.Name)
-			timeLbl.SetText(formatRelativeTime(r.JoinedAt))
-		},
+	var joinInputRow fyne.CanvasObject
+	if mobile {
+		joinInputRow = container.NewVBox(v.JoinEntry, v.JoinBtn)
+	} else {
+		joinInputRow = container.NewBorder(nil, nil, nil, v.JoinBtn, v.JoinEntry)
+	}
+	joinSection := container.NewVBox(
+		joinHeading,
+		joinHint,
+		newSettingsSpacer(8),
+		newFieldLegend("INVITE LINK OR ROOM URI"),
+		joinInputRow,
 	)
-	v.RecentList.OnSelected = func(id widget.ListItemID) {
-		v.RecentList.UnselectAll()
-		if id >= 0 && id < len(v.recent) {
-			if v.onJoinRecentRoom != nil {
-				v.onJoinRecentRoom(v.recent[id])
-			} else if v.onJoinRecent != nil {
-				v.onJoinRecent(v.recent[id].Link)
-			}
-		}
+
+	// --- Bottom Footer Bar ---
+	settingsLabel := "SIGNALING & SETTINGS"
+	importLabel := "IMPORT PROFILE"
+	if mobile {
+		settingsLabel = "SETTINGS"
+		importLabel = "IMPORT"
+	}
+	v.SettingsBtn = evaui.NewButton(settingsLabel, evaui.RoleSecondary, onSettings)
+	v.ImportBtn = evaui.NewButton(importLabel, evaui.RoleAlternative, onImport)
+
+	var footerBar fyne.CanvasObject
+	if mobile {
+		footerBar = container.NewVBox(
+			NewRule(),
+			container.NewPadded(container.NewGridWithColumns(2, v.SettingsBtn, v.ImportBtn)),
+		)
+	} else {
+		footerBar = container.NewVBox(
+			NewRule(),
+			container.NewPadded(container.NewBorder(nil, nil, v.SettingsBtn, v.ImportBtn)),
+		)
 	}
 
-	recentCard := container.NewBorder(
-		widget.NewLabelWithStyle("Recent Spaces", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		nil, nil, nil,
-		container.NewGridWrap(fyne.NewSize(420, 150), v.RecentList),
-	)
+	footerBar = newOpaqueChrome(footerBar)
 
-	joinBox := container.NewBorder(nil, nil, nil, v.JoinBtn, v.JoinEntry)
-	card := container.NewVBox(
-		title,
-		subtitle,
-		idRow,
-		widget.NewSeparator(),
-		v.RoomNameEntry,
-		v.RoomDescEntry,
-		v.CreateBtn,
-		widget.NewLabelWithStyle("Join via Invite Link", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		joinBox,
-		widget.NewSeparator(),
-		recentCard,
-		container.NewHBox(v.ImportBtn, layout.NewSpacer(), v.SettingsBtn),
-	)
+	// --- Main Content ---
+	body := container.NewPadded(container.NewVBox(
+		newSettingsSpacer(8),
+		createSection,
+		newSettingsSpacer(16),
+		NewRule(),
+		newSettingsSpacer(16),
+		joinSection,
+	))
+	center := container.NewVScroll(body)
 
-	v.Root = container.NewCenter(container.NewPadded(card))
-	v.RefreshRecent(state.RecentRoomsSnapshot())
+	// Paint center scroll area before opaque header/footer chrome so nested
+	// scrollables (such as widget.Entry) cannot bleed over header/footer controls.
+	v.Root = container.New(
+		layout.NewBorderLayout(header, footerBar, nil, nil),
+		center,
+		header,
+		footerBar,
+	)
 	return v
 }
 
-// RefreshRecent updates the recent spaces list data.
-func (v *WelcomeView) RefreshRecent(rooms []store.RecentRoom) {
-	v.recent = append([]store.RecentRoom(nil), rooms...)
-	v.RecentList.Refresh()
-}
-
-func formatRelativeTime(unixMs int64) string {
-	if unixMs <= 0 {
-		return ""
-	}
-	d := time.Since(time.UnixMilli(unixMs))
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	}
-}
+// RefreshRecent is kept for compatibility; recent rooms are now shown as tabs in SidebarView.
+func (v *WelcomeView) RefreshRecent(_ []store.RecentRoom) {}

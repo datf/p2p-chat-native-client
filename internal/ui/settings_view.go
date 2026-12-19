@@ -15,15 +15,71 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"image/color"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/session"
 )
+
+func activeThemeSize(name fyne.ThemeSizeName, fallback float32) float32 {
+	if a := fyne.CurrentApp(); a != nil && a.Settings().Theme() != nil {
+		if s := a.Settings().Theme().Size(name); s > 0 {
+			return s
+		}
+	}
+	return fallback
+}
+
+func newSettingsHeading(title, subtitle string) fyne.CanvasObject {
+	h := canvas.NewText(strings.ToUpper(title), color.White)
+	h.TextStyle = fyne.TextStyle{Bold: true}
+	h.TextSize = activeThemeSize(theme.SizeNameHeadingText, 24) * 1.15
+	items := []fyne.CanvasObject{h}
+	if strings.TrimSpace(subtitle) != "" {
+		sub := canvas.NewText(subtitle, evaui.Color(nil, evaui.ColorNameMuted))
+		sub.TextSize = activeThemeSize(theme.SizeNameText, 14)
+		items = append(items, sub)
+	}
+	items = append(items, newSettingsSpacer(4), NewRule())
+	return container.NewVBox(items...)
+}
+
+func newSettingsSubHeading(title string, role ...evaui.Role) fyne.CanvasObject {
+	col := color.Color(color.White)
+	if len(role) > 0 {
+		col = evaui.RoleColor(nil, role[0])
+	}
+	t := canvas.NewText(strings.ToUpper(title), col)
+	t.TextStyle = fyne.TextStyle{Bold: true}
+	t.TextSize = activeThemeSize(theme.SizeNameSubHeadingText, 18)
+	return t
+}
+
+func newFieldLegend(text string) fyne.CanvasObject {
+	t := canvas.NewText(strings.ToUpper(text), color.White)
+	t.TextStyle = fyne.TextStyle{Bold: true}
+	t.TextSize = activeThemeSize(theme.SizeNameText, 14)
+	return t
+}
+
+func newSettingsSpacer(h float32) fyne.CanvasObject {
+	r := canvas.NewRectangle(color.Transparent)
+	r.SetMinSize(fyne.NewSize(1, h))
+	return r
+}
+
+func newTwoColFields(mobile bool, left, right fyne.CanvasObject) fyne.CanvasObject {
+	if mobile {
+		return container.NewVBox(left, right)
+	}
+	return container.NewGridWithColumns(2, left, right)
+}
 
 // SettingsCallbacks notifies AppShell when persistent settings change.
 type SettingsCallbacks struct {
 	OnSignalingChanged     func(url string)
 	OnSTUNChanged          func(urls []string)
-	OnThemeChanged         func(dark bool)
+	OnThemeChanged         func(themeName string)
 	OnIdentityChanged      func(seedHex string)
 	OnAudioInputChanged    func(deviceID string)
 	OnAudioOutputChanged   func(deviceID string)
@@ -35,81 +91,419 @@ type SettingsCallbacks struct {
 
 // SettingsOptions passes current persisted UI flags into the Settings dialog.
 type SettingsOptions struct {
-	DarkMode             bool
+	ThemeName            string
 	NotificationsEnabled bool
 	TrayEnabled          bool
 	Mobile               bool
 	STUNURLs             []string
+	InitialTab           string // "network", "audio", "video", "account", "appearance", "about"
 }
 
-type settingsCategory struct {
-	ID    string
-	Title string
-	Icon  fyne.Resource
+// SettingsHandle exposes live EVA-UI Settings dialog widgets for tests and automation.
+type SettingsHandle struct {
+	Dialog    *evaui.Dialog
+	Tabs      *evaui.Tabs
+	CancelBtn *evaui.Button
+	ApplyBtn  *evaui.Button
+	SaveBtn   *evaui.Button
+	ThemeSeg  *evaui.SegmentedControl
+	SigEntry  *widget.Entry
+	STUNEntry *widget.Entry
 }
 
-// ShowSettingsDialog displays categorized network, media device (with self-tests), identity, and appearance preferences.
+// ShowSettingsDialog displays the EVA-UI Settings modal with 6 semantic-role tabs
+// and staged CANCEL / APPLY (dirty-gated) / SAVE (always enabled) footer actions.
 func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manager, opts SettingsOptions, cb SettingsCallbacks) {
-	categories := []settingsCategory{
-		{ID: "account", Title: "Account & Identity", Icon: theme.AccountIcon()},
-		{ID: "audio", Title: "Audio", Icon: theme.VolumeUpIcon()},
-		{ID: "video", Title: "Video", Icon: theme.MediaVideoIcon()},
-		{ID: "network", Title: "Network & Appearance", Icon: theme.SettingsIcon()},
-		{ID: "about", Title: "About", Icon: theme.InfoIcon()},
+	OpenSettingsDialog(win, mgr, med, opts, cb)
+}
+
+// OpenSettingsDialog opens the EVA-UI Settings modal and returns a handle to its controls.
+func OpenSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manager, opts SettingsOptions, cb SettingsCallbacks) *SettingsHandle {
+	if win == nil {
+		return nil
 	}
 
-	// Shared form fields read on Save.
+	// Staged state committed on APPLY or SAVE, rolled back on CANCEL/Dismiss.
+	committedTheme := NormalizeThemeName(opts.ThemeName)
+	pending := struct {
+		signalingURL string
+		stunRaw      string
+		notifEnabled bool
+		trayEnabled  bool
+		audioInID    string
+		audioOutID   string
+		videoInID    string
+		videoCfg     media.VideoCaptureConfig
+		themeName    string
+		seedHex      string
+	}{
+		signalingURL: mgr.SignalingURL(),
+		stunRaw:      strings.Join(opts.STUNURLs, ", "),
+		notifEnabled: opts.NotificationsEnabled,
+		trayEnabled:  opts.TrayEnabled,
+		audioInID:    med.AudioInputID,
+		audioOutID:   med.AudioOutID,
+		videoInID:    med.VideoInputID,
+		videoCfg:     med.VideoCaptureConfig(),
+		themeName:    committedTheme,
+		seedHex:      mgr.IdentitySeedHex(),
+	}
+
+	dirty := false
+	var applyBtn *evaui.Button
+	var saveBtn *evaui.Button
+	var cancelBtn *evaui.Button
+	var dlg *evaui.Dialog
+
+	markDirty := func() {
+		dirty = true
+		if applyBtn != nil && applyBtn.Disabled() {
+			applyBtn.Enable()
+		}
+	}
+
+	// Inline validation alert inside NETWORK tab.
+	netErrAlert := evaui.NewAlert(evaui.AlertDanger, "VALIDATION ERROR", "")
+	netErrAlert.Hide()
+
+	// --- TAB 1: NETWORK ---
 	sigEntry := widget.NewEntry()
-	sigEntry.SetText(mgr.SignalingURL())
+	sigEntry.SetText(pending.signalingURL)
 	sigEntry.SetPlaceHolder("ws://localhost:8080/ws")
+	sigEntry.OnChanged = func(s string) {
+		pending.signalingURL = s
+		netErrAlert.Hide()
+		markDirty()
+	}
 
 	stunEntry := widget.NewEntry()
-	stunEntry.SetText(strings.Join(opts.STUNURLs, ", "))
+	stunEntry.SetText(pending.stunRaw)
 	stunEntry.SetPlaceHolder("stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478")
+	stunEntry.OnChanged = func(s string) {
+		pending.stunRaw = s
+		netErrAlert.Hide()
+		markDirty()
+	}
 
-	seedEntry := widget.NewPasswordEntry()
-	seedEntry.SetText(mgr.IdentitySeedHex())
+	notifSwitch := evaui.NewSwitch("ENABLE DESKTOP NOTIFICATIONS", func(on bool) {
+		pending.notifEnabled = on
+		markDirty()
+	})
+	notifSwitch.Role = evaui.RoleSecondary
+	notifSwitch.Checked = pending.notifEnabled
 
-	buildAccountView := func() fyne.CanvasObject {
-		signPub, encPub := "", ""
-		if id := mgr.Identity(); id != nil {
-			signPub = id.Address()
-			encPub = id.EncAddress()
-		}
-		signLbl := widget.NewLabel(signPub)
-		signLbl.Truncation = fyne.TextTruncateEllipsis
-		encLbl := widget.NewLabel(encPub)
-		encLbl.Truncation = fyne.TextTruncateEllipsis
-
-		copySeedBtn := widget.NewButtonWithIcon("Copy Seed", theme.ContentCopyIcon(), func() {
-			win.Clipboard().SetContent(mgr.IdentitySeedHex())
+	sysItems := []fyne.CanvasObject{notifSwitch}
+	if !opts.Mobile {
+		traySwitch := evaui.NewSwitch("KEEP RUNNING IN SYSTEM TRAY ON CLOSE", func(on bool) {
+			pending.trayEnabled = on
+			markDirty()
 		})
-		importSeedBtn := widget.NewButtonWithIcon("Import File", theme.FolderOpenIcon(), func() {
-			ShowSeedImportFilePicker(win, opts.Mobile, func(importedHex string) {
-				if err := mgr.SetIdentityFromSeedHex(importedHex); err != nil {
-					dialog.ShowError(err, win)
-					return
-				}
-				seedEntry.SetText(importedHex)
-				if id := mgr.Identity(); id != nil {
-					signLbl.SetText(id.Address())
-					encLbl.SetText(id.EncAddress())
-				}
-				if cb.OnIdentityChanged != nil {
-					cb.OnIdentityChanged(importedHex)
-				}
+		traySwitch.Role = evaui.RoleSecondary
+		traySwitch.Checked = pending.trayEnabled
+		sysItems = append(sysItems, traySwitch)
+	}
+
+	networkTabContent := container.NewVScroll(container.NewVBox(
+		newSettingsHeading("NETWORK & ICE", "Configure signaling gateway endpoints, ICE servers, and desktop integration."),
+		newSettingsSpacer(4),
+		newFieldLegend("SIGNALING GATEWAY URL"),
+		sigEntry,
+		newSettingsSpacer(4),
+		newFieldLegend("STUN / ICE SERVERS (COMMA-SEPARATED)"),
+		stunEntry,
+		netErrAlert,
+		newSettingsSpacer(8),
+		NewRule(),
+		newSettingsSpacer(4),
+		newSettingsSubHeading("SYSTEM INTEGRATION"),
+		container.NewVBox(sysItems...),
+	))
+
+	// --- TAB 2: AUDIO ---
+	inDevs := med.AudioInputs()
+	outDevs := med.AudioOutputs()
+	inNames, inNameToID := deviceNameMap(inDevs)
+	outNames, outNameToID := deviceNameMap(outDevs)
+
+	micSelect := evaui.NewSelect(inNames, func(choice string) {
+		if id, ok := inNameToID[choice]; ok {
+			pending.audioInID = id
+			markDirty()
+		}
+	})
+	micSelect.Role = evaui.RoleInformation
+	micSelect.Selected = deviceNameByID(inDevs, med.AudioInputID)
+
+	outSelect := evaui.NewSelect(outNames, func(choice string) {
+		if id, ok := outNameToID[choice]; ok {
+			pending.audioOutID = id
+			markDirty()
+		}
+	})
+	outSelect.Role = evaui.RoleInformation
+	outSelect.Selected = deviceNameByID(outDevs, med.AudioOutID)
+
+	levelMeter := evaui.NewMeter(0)
+	levelMeter.Min = 0
+	levelMeter.Max = 1
+	levelMeter.Thickness = evaui.MeterMedium
+	levelMeter.Segments = 20
+	levelMeter.Ticks = 10
+	levelMeter.ShowValue = true
+	levelMeter.SetThresholds(0.15, 0.85, 0.50)
+
+	testRunning := false
+	var testBtn *evaui.Button
+	testBtn = evaui.NewSolidButton("START LOOPBACK TEST", evaui.RoleSecondary, func() {
+		if testRunning {
+			med.StopAudioTest()
+			testRunning = false
+			levelMeter.SetValue(0)
+			testBtn.SetText("START LOOPBACK TEST")
+			testBtn.SetRole(evaui.RoleSecondary)
+			return
+		}
+		testRunning = true
+		testBtn.SetText("STOP LOOPBACK TEST")
+		testBtn.SetRole(evaui.RoleAlert)
+		_ = med.StartAudioTest(time.Second, func(level float64) {
+			fyne.Do(func() {
+				levelMeter.SetValue(level)
 			})
 		})
-		resetIDBtn := widget.NewButtonWithIcon("New Identity", theme.ViewRefreshIcon(), func() {
-			dialog.ShowConfirm("Reset Identity", "Generate a new cryptographic identity? Your previous seed will be replaced.", func(ok bool) {
+	})
+
+	audioTabContent := container.NewVScroll(container.NewVBox(
+		newSettingsHeading("AUDIO & DEVICES", "Select microphone and output devices, then run a quick loopback check."),
+		newSettingsSpacer(4),
+		newTwoColFields(
+			opts.Mobile,
+			container.NewVBox(newFieldLegend("MICROPHONE"), micSelect),
+			container.NewVBox(newFieldLegend("SPEAKER / OUTPUT"), outSelect),
+		),
+		newSettingsSpacer(8),
+		NewRule(),
+		newSettingsSpacer(4),
+		newSettingsSubHeading("1-SECOND LOOPBACK TEST", evaui.RoleSecondary),
+		levelMeter,
+		container.NewHBox(testBtn, layout.NewSpacer()),
+	))
+
+	// --- TAB 3: VIDEO ---
+	camDevs := med.VideoInputs()
+	camNames, camNameToID := deviceNameMap(camDevs)
+
+	camSelect := evaui.NewSelect(camNames, func(choice string) {
+		if id, ok := camNameToID[choice]; ok {
+			pending.videoInID = id
+			markDirty()
+		}
+	})
+	camSelect.Role = evaui.RoleInformation
+	camSelect.Selected = deviceNameByID(camDevs, med.VideoInputID)
+
+	curCfg := pending.videoCfg
+	camResLabels := make([]string, 0, len(media.WebcamResolutionPresets))
+	camResByLabel := make(map[string]media.VideoResolutionPreset, len(media.WebcamResolutionPresets))
+	selectedCamRes := media.WebcamResolutionPresets[1].Label
+	for _, p := range media.WebcamResolutionPresets {
+		camResLabels = append(camResLabels, p.Label)
+		camResByLabel[p.Label] = p
+		if p.Width == curCfg.CamWidth && p.Height == curCfg.CamHeight {
+			selectedCamRes = p.Label
+		}
+	}
+	camResSelect := evaui.NewSelect(camResLabels, func(choice string) {
+		if p, ok := camResByLabel[choice]; ok {
+			pending.videoCfg.CamWidth = p.Width
+			pending.videoCfg.CamHeight = p.Height
+			markDirty()
+		}
+	})
+	camResSelect.Role = evaui.RoleInformation
+	camResSelect.Selected = selectedCamRes
+
+	camFPSLabels := make([]string, 0, len(media.WebcamFPSPresets))
+	camFPSByLabel := make(map[string]int, len(media.WebcamFPSPresets))
+	selectedCamFPS := fmt.Sprintf("%d", curCfg.CamFPS)
+	for _, f := range media.WebcamFPSPresets {
+		lbl := fmt.Sprintf("%d", f)
+		camFPSLabels = append(camFPSLabels, lbl)
+		camFPSByLabel[lbl] = f
+	}
+	if _, ok := camFPSByLabel[selectedCamFPS]; !ok {
+		selectedCamFPS = "24"
+	}
+	camFPSSeg := evaui.NewSegmentedControl(camFPSLabels, evaui.RolePrimary, func(choice string) {
+		if f, ok := camFPSByLabel[choice]; ok {
+			pending.videoCfg.CamFPS = f
+			markDirty()
+		}
+	})
+	camFPSSeg.EqualWidth = true
+	camFPSSeg.Selected = selectedCamFPS
+
+	videoItems := []fyne.CanvasObject{
+		newSettingsHeading("VIDEO & CAMERA", "Configure local camera capture and screen-share bandwidth caps for group calls."),
+		newSettingsSpacer(4),
+		newFieldLegend("CAMERA INPUT DEVICE"),
+		camSelect,
+		newSettingsSpacer(4),
+		newTwoColFields(
+			opts.Mobile,
+			container.NewVBox(newFieldLegend("WEBCAM RESOLUTION"), camResSelect),
+			container.NewVBox(newFieldLegend("WEBCAM FPS"), camFPSSeg),
+		),
+	}
+
+	if !opts.Mobile {
+		scrResLabels := make([]string, 0, len(media.ScreenResolutionPresets))
+		scrResByLabel := make(map[string]media.VideoResolutionPreset, len(media.ScreenResolutionPresets))
+		selectedScrRes := media.ScreenResolutionPresets[0].Label
+		for _, p := range media.ScreenResolutionPresets {
+			scrResLabels = append(scrResLabels, p.Label)
+			scrResByLabel[p.Label] = p
+			if p.Width == curCfg.ScreenMaxWidth && p.Height == curCfg.ScreenMaxHeight {
+				selectedScrRes = p.Label
+			}
+		}
+		scrResSelect := evaui.NewSelect(scrResLabels, func(choice string) {
+			if p, ok := scrResByLabel[choice]; ok {
+				pending.videoCfg.ScreenMaxWidth = p.Width
+				pending.videoCfg.ScreenMaxHeight = p.Height
+				markDirty()
+			}
+		})
+		scrResSelect.Role = evaui.RoleInformation
+		scrResSelect.Selected = selectedScrRes
+
+		scrFPSLabels := make([]string, 0, len(media.ScreenFPSPresets))
+		scrFPSByLabel := make(map[string]int, len(media.ScreenFPSPresets))
+		selectedScrFPS := fmt.Sprintf("%d", curCfg.ScreenMaxFPS)
+		for _, f := range media.ScreenFPSPresets {
+			lbl := fmt.Sprintf("%d", f)
+			scrFPSLabels = append(scrFPSLabels, lbl)
+			scrFPSByLabel[lbl] = f
+		}
+		if _, ok := scrFPSByLabel[selectedScrFPS]; !ok {
+			selectedScrFPS = "15"
+		}
+		scrFPSSeg := evaui.NewSegmentedControl(scrFPSLabels, evaui.RolePrimary, func(choice string) {
+			if f, ok := scrFPSByLabel[choice]; ok {
+				pending.videoCfg.ScreenMaxFPS = f
+				markDirty()
+			}
+		})
+		scrFPSSeg.EqualWidth = true
+		scrFPSSeg.Selected = selectedScrFPS
+
+		videoItems = append(videoItems,
+			newSettingsSpacer(8),
+			NewRule(),
+			newSettingsSpacer(4),
+			newSettingsSubHeading("SCREEN SHARE LIMITS", evaui.RoleSecondary),
+			newTwoColFields(
+				opts.Mobile,
+				container.NewVBox(newFieldLegend("MAX SCREEN RESOLUTION"), scrResSelect),
+				container.NewVBox(newFieldLegend("SHARE FRAME RATE (FPS)"), scrFPSSeg),
+			),
+		)
+	}
+
+	previewImg := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 320, 180)))
+	previewImg.FillMode = canvas.ImageFillContain
+	previewImg.ScaleMode = canvas.ImageScaleFastest
+	previewImg.SetMinSize(fyne.NewSize(300, 170))
+
+	previewRunning := false
+	var previewBtn *evaui.Button
+	previewBtn = evaui.NewSolidButton("START PREVIEW", evaui.RoleSecondary, func() {
+		if previewRunning {
+			med.StopVideoTest()
+			previewRunning = false
+			previewBtn.SetText("START PREVIEW")
+			previewBtn.SetRole(evaui.RoleSecondary)
+			return
+		}
+		previewRunning = true
+		previewBtn.SetText("STOP PREVIEW")
+		previewBtn.SetRole(evaui.RoleAlert)
+		_ = med.StartVideoTest(func(img image.Image) {
+			fyne.Do(func() {
+				previewImg.Image = img
+				previewImg.Refresh()
+			})
+		})
+	})
+
+	previewFrame := evaui.NewPanel("", evaui.RoleInformation, container.NewCenter(previewImg))
+	previewFrame.NoPadding = true
+	videoItems = append(videoItems,
+		newSettingsSpacer(8),
+		NewRule(),
+		newSettingsSpacer(4),
+		newSettingsSubHeading("LIVE CAMERA PREVIEW"),
+		previewFrame,
+		container.NewHBox(previewBtn, layout.NewSpacer()),
+	)
+
+	videoTabContent := container.NewVScroll(container.NewVBox(videoItems...))
+
+	// --- TAB 4: ACCOUNT (RoleAlternative Blue + Danger Keys Panel) ---
+	signPub, encPub := "", ""
+	if id := mgr.Identity(); id != nil {
+		signPub = id.Address()
+		encPub = id.EncAddress()
+	}
+	signLbl := widget.NewLabel(signPub)
+	signLbl.Truncation = fyne.TextTruncateEllipsis
+	encLbl := widget.NewLabel(encPub)
+	encLbl.Truncation = fyne.TextTruncateEllipsis
+
+	seedEntry := widget.NewPasswordEntry()
+	seedEntry.SetText(pending.seedHex)
+	seedEntry.OnChanged = func(s string) {
+		pending.seedHex = s
+		markDirty()
+	}
+
+	copySeedBtn := evaui.NewButton("COPY SEED", evaui.RoleInformation, func() {
+		win.Clipboard().SetContent(mgr.IdentitySeedHex())
+	})
+	importSeedBtn := evaui.NewSolidButton("IMPORT SEED FILE", evaui.RoleAlternative, func() {
+		ShowSeedImportFilePicker(win, opts.Mobile, func(importedHex string) {
+			if err := mgr.SetIdentityFromSeedHex(importedHex); err != nil {
+				ShowErrorDialog(win, err)
+				return
+			}
+			pending.seedHex = importedHex
+			seedEntry.SetText(importedHex)
+			if id := mgr.Identity(); id != nil {
+				signLbl.SetText(id.Address())
+				encLbl.SetText(id.EncAddress())
+			}
+			if cb.OnIdentityChanged != nil {
+				cb.OnIdentityChanged(importedHex)
+			}
+		})
+	})
+	resetIDBtn := evaui.NewSolidButton("RESET IDENTITY", evaui.RoleAlert, func() {
+		evaui.NewConfirmDialog(
+			"RESET IDENTITY",
+			"Generate a new cryptographic identity? Your previous seed will be replaced.",
+			"RESET",
+			"CANCEL",
+			evaui.RoleAlert,
+			func(ok bool) {
 				if !ok {
 					return
 				}
 				seedHex, err := mgr.GenerateIdentity()
 				if err != nil {
-					dialog.ShowError(err, win)
+					ShowErrorDialog(win, err)
 					return
 				}
+				pending.seedHex = seedHex
 				seedEntry.SetText(seedHex)
 				if id := mgr.Identity(); id != nil {
 					signLbl.SetText(id.Address())
@@ -118,377 +512,270 @@ func ShowSettingsDialog(win fyne.Window, mgr *session.Manager, med *media.Manage
 				if cb.OnIdentityChanged != nil {
 					cb.OnIdentityChanged(seedHex)
 				}
-			}, win)
-		})
-		resetIDBtn.Importance = widget.DangerImportance
+			},
+		).Show(win.Canvas())
+	})
 
-		acctMgr := mgr.AccountManager()
-		return container.NewVScroll(container.NewVBox(
-			BuildAccountsPanel(win, mgr, acctMgr),
-			widget.NewSeparator(),
-			widget.NewLabel("Overlay Transport Identity"),
-			widget.NewForm(
-				widget.NewFormItem("Ed25519 Key", signLbl),
-				widget.NewFormItem("X25519 Key", encLbl),
-				widget.NewFormItem("Identity Seed", seedEntry),
-				widget.NewFormItem("Actions", container.NewHBox(copySeedBtn, importSeedBtn, resetIDBtn)),
-			),
-		))
+	keysSection := container.NewVBox(
+		newSettingsSpacer(8),
+		NewRule(),
+		newSettingsSpacer(4),
+		newSettingsSubHeading("CRYPTOGRAPHIC KEYS & RESET", evaui.RoleAlert),
+		newTwoColFields(
+			opts.Mobile,
+			container.NewVBox(newFieldLegend("ED25519 KEY"), signLbl),
+			container.NewVBox(newFieldLegend("X25519 KEY"), encLbl),
+		),
+		newSettingsSpacer(4),
+		newFieldLegend("IDENTITY SEED"),
+		seedEntry,
+		container.NewHBox(copySeedBtn, importSeedBtn, layout.NewSpacer(), resetIDBtn),
+	)
+
+	accountTabContent := container.NewVScroll(container.NewVBox(
+		newSettingsHeading("ACCOUNT & IDENTITY", "Manage your profile, linked devices, vault lock, and cryptographic keys."),
+		newSettingsSpacer(4),
+		BuildAccountsPanel(win, mgr, mgr.AccountManager()),
+		keysSection,
+	))
+
+	// --- TAB 5: APPEARANCE ---
+	paletteLabelToTheme := map[string]string{
+		"ORIGINAL": ThemeEVAOriginal,
+		"MODERN":   ThemeEVAModern,
+		"MONO":     ThemeEVAMono,
+	}
+	themeToPaletteLabel := map[string]string{
+		ThemeEVAOriginal: "ORIGINAL",
+		ThemeEVAModern:   "MODERN",
+		ThemeEVAMono:     "MONO",
 	}
 
-	buildAudioView := func() fyne.CanvasObject {
-		inDevs := med.AudioInputs()
-		outDevs := med.AudioOutputs()
-		inNames, inNameToID := deviceNameMap(inDevs)
-		outNames, outNameToID := deviceNameMap(outDevs)
-
-		micSelect := widget.NewSelect(inNames, func(choice string) {
-			if id, ok := inNameToID[choice]; ok {
-				_ = med.SetAudioInputDevice(id)
-				if cb.OnAudioInputChanged != nil {
-					cb.OnAudioInputChanged(id)
-				}
-			}
-		})
-		micSelect.Selected = deviceNameByID(inDevs, med.AudioInputID)
-
-		outSelect := widget.NewSelect(outNames, func(choice string) {
-			if id, ok := outNameToID[choice]; ok {
-				_ = med.SetAudioOutputDevice(id)
-				if cb.OnAudioOutputChanged != nil {
-					cb.OnAudioOutputChanged(id)
-				}
-			}
-		})
-		outSelect.Selected = deviceNameByID(outDevs, med.AudioOutID)
-
-		levelBar := widget.NewProgressBar()
-		levelBar.Min = 0
-		levelBar.Max = 1
-		testRunning := false
-		var testBtn *widget.Button
-		testBtn = widget.NewButtonWithIcon("Start 1s Loopback Test", theme.MediaPlayIcon(), func() {
-			if testRunning {
-				med.StopAudioTest()
-				testRunning = false
-				levelBar.SetValue(0)
-				testBtn.SetText("Start 1s Loopback Test")
-				testBtn.SetIcon(theme.MediaPlayIcon())
-				return
-			}
-			testRunning = true
-			testBtn.SetText("Stop Loopback Test")
-			testBtn.SetIcon(theme.MediaStopIcon())
-			_ = med.StartAudioTest(time.Second, func(level float64) {
-				fyne.Do(func() {
-					levelBar.SetValue(level)
-				})
-			})
-		})
-
-		return container.NewVScroll(container.NewVBox(
-			widget.NewForm(
-				widget.NewFormItem("Microphone", micSelect),
-				widget.NewFormItem("Speaker / Output", outSelect),
-			),
-			widget.NewSeparator(),
-			widget.NewLabelWithStyle("Microphone & Speaker Test (1-second delay loopback)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			levelBar,
-			container.NewHBox(testBtn),
-		))
-	}
-
-	buildVideoView := func() fyne.CanvasObject {
-		camDevs := med.VideoInputs()
-		camNames, camNameToID := deviceNameMap(camDevs)
-
-		camSelect := widget.NewSelect(camNames, func(choice string) {
-			if id, ok := camNameToID[choice]; ok {
-				_ = med.SetVideoInputDevice(id)
-				if cb.OnVideoInputChanged != nil {
-					cb.OnVideoInputChanged(id)
-				}
-			}
-		})
-		camSelect.Selected = deviceNameByID(camDevs, med.VideoInputID)
-
-		applyVideoCfg := func(mut func(cfg *media.VideoCaptureConfig)) {
-			cfg := med.VideoCaptureConfig()
-			mut(&cfg)
-			_ = med.SetVideoCaptureConfig(cfg)
-			if cb.OnVideoConfigChanged != nil {
-				cb.OnVideoConfigChanged(med.VideoCaptureConfig())
-			}
-		}
-
-		curCfg := med.VideoCaptureConfig()
-		camResLabels := make([]string, 0, len(media.WebcamResolutionPresets))
-		camResByLabel := make(map[string]media.VideoResolutionPreset, len(media.WebcamResolutionPresets))
-		selectedCamRes := media.WebcamResolutionPresets[1].Label // 480p default
-		for _, p := range media.WebcamResolutionPresets {
-			camResLabels = append(camResLabels, p.Label)
-			camResByLabel[p.Label] = p
-			if p.Width == curCfg.CamWidth && p.Height == curCfg.CamHeight {
-				selectedCamRes = p.Label
-			}
-		}
-		camResSelect := widget.NewSelect(camResLabels, func(choice string) {
-			if p, ok := camResByLabel[choice]; ok {
-				applyVideoCfg(func(c *media.VideoCaptureConfig) {
-					c.CamWidth = p.Width
-					c.CamHeight = p.Height
-				})
-			}
-		})
-		camResSelect.Selected = selectedCamRes
-
-		camFPSLabels := make([]string, 0, len(media.WebcamFPSPresets))
-		camFPSByLabel := make(map[string]int, len(media.WebcamFPSPresets))
-		selectedCamFPS := fmt.Sprintf("%d FPS", curCfg.CamFPS)
-		for _, f := range media.WebcamFPSPresets {
-			lbl := fmt.Sprintf("%d FPS", f)
-			camFPSLabels = append(camFPSLabels, lbl)
-			camFPSByLabel[lbl] = f
-		}
-		if _, ok := camFPSByLabel[selectedCamFPS]; !ok {
-			selectedCamFPS = "24 FPS"
-		}
-		camFPSSelect := widget.NewSelect(camFPSLabels, func(choice string) {
-			if f, ok := camFPSByLabel[choice]; ok {
-				applyVideoCfg(func(c *media.VideoCaptureConfig) { c.CamFPS = f })
-			}
-		})
-		camFPSSelect.Selected = selectedCamFPS
-
-		scrResLabels := make([]string, 0, len(media.ScreenResolutionPresets))
-		scrResByLabel := make(map[string]media.VideoResolutionPreset, len(media.ScreenResolutionPresets))
-		selectedScrRes := media.ScreenResolutionPresets[0].Label // 720p default
-		for _, p := range media.ScreenResolutionPresets {
-			scrResLabels = append(scrResLabels, p.Label)
-			scrResByLabel[p.Label] = p
-			if p.Width == curCfg.ScreenMaxWidth && p.Height == curCfg.ScreenMaxHeight {
-				selectedScrRes = p.Label
-			}
-		}
-		scrResSelect := widget.NewSelect(scrResLabels, func(choice string) {
-			if p, ok := scrResByLabel[choice]; ok {
-				applyVideoCfg(func(c *media.VideoCaptureConfig) {
-					c.ScreenMaxWidth = p.Width
-					c.ScreenMaxHeight = p.Height
-				})
-			}
-		})
-		scrResSelect.Selected = selectedScrRes
-
-		scrFPSLabels := make([]string, 0, len(media.ScreenFPSPresets))
-		scrFPSByLabel := make(map[string]int, len(media.ScreenFPSPresets))
-		selectedScrFPS := fmt.Sprintf("%d FPS", curCfg.ScreenMaxFPS)
-		for _, f := range media.ScreenFPSPresets {
-			lbl := fmt.Sprintf("%d FPS", f)
-			scrFPSLabels = append(scrFPSLabels, lbl)
-			scrFPSByLabel[lbl] = f
-		}
-		if _, ok := scrFPSByLabel[selectedScrFPS]; !ok {
-			selectedScrFPS = "15 FPS"
-		}
-		scrFPSSelect := widget.NewSelect(scrFPSLabels, func(choice string) {
-			if f, ok := scrFPSByLabel[choice]; ok {
-				applyVideoCfg(func(c *media.VideoCaptureConfig) { c.ScreenMaxFPS = f })
-			}
-		})
-		scrFPSSelect.Selected = selectedScrFPS
-
-		previewImg := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 320, 200)))
-		previewImg.FillMode = canvas.ImageFillContain
-		previewImg.ScaleMode = canvas.ImageScaleFastest
-		previewImg.SetMinSize(fyne.NewSize(320, 200))
-
-		previewRunning := false
-		var previewBtn *widget.Button
-		previewBtn = widget.NewButtonWithIcon("Start Camera Preview", theme.MediaVideoIcon(), func() {
-			if previewRunning {
-				med.StopVideoTest()
-				previewRunning = false
-				previewBtn.SetText("Start Camera Preview")
-				return
-			}
-			previewRunning = true
-			previewBtn.SetText("Stop Camera Preview")
-			_ = med.StartVideoTest(func(img image.Image) {
-				fyne.Do(func() {
-					previewImg.Image = img
-					previewImg.Refresh()
-				})
-			})
-		})
-
-		return container.NewVScroll(container.NewVBox(
-			widget.NewForm(
-				widget.NewFormItem("Camera", camSelect),
-				widget.NewFormItem("Webcam Resolution", camResSelect),
-				widget.NewFormItem("Webcam FPS", camFPSSelect),
-				widget.NewFormItem("Max Screen Resolution", scrResSelect),
-				widget.NewFormItem("Max Screen FPS", scrFPSSelect),
-			),
-			widget.NewSeparator(),
-			container.NewCenter(previewImg),
-			container.NewHBox(layout.NewSpacer(), previewBtn, layout.NewSpacer()),
-		))
-	}
-
-	buildNetworkView := func() fyne.CanvasObject {
-		themeSelect := widget.NewSelect([]string{"Dark", "Light"}, func(choice string) {
-			if cb.OnThemeChanged != nil {
-				cb.OnThemeChanged(choice == "Dark")
-			}
-		})
-		if opts.DarkMode {
-			themeSelect.Selected = "Dark"
-		} else {
-			themeSelect.Selected = "Light"
-		}
-
-		notifCheck := widget.NewCheck("Enable desktop notifications", func(checked bool) {
-			if cb.OnNotificationsChanged != nil {
-				cb.OnNotificationsChanged(checked)
-			}
-		})
-		notifCheck.SetChecked(opts.NotificationsEnabled)
-
-		items := []*widget.FormItem{
-			widget.NewFormItem("Signaling Gateway", sigEntry),
-			widget.NewFormItem("STUN / ICE Servers", stunEntry),
-			widget.NewFormItem("Theme", themeSelect),
-			widget.NewFormItem("Notifications", notifCheck),
-		}
-		if !opts.Mobile {
-			trayCheck := widget.NewCheck("Keep running in system tray when closing window", func(checked bool) {
-				if cb.OnTrayChanged != nil {
-					cb.OnTrayChanged(checked)
-				}
-			})
-			trayCheck.SetChecked(opts.TrayEnabled)
-			items = append(items, widget.NewFormItem("System Tray", trayCheck))
-		}
-		return container.NewVScroll(widget.NewForm(items...))
-	}
-
-	buildAboutView := func() fyne.CanvasObject {
-		return container.NewVBox(
-			widget.NewLabelWithStyle("Cotilla Native Client", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			widget.NewLabel(formatAppAbout()),
-			widget.NewLabel("Zero-knowledge E2EE P2P burner rooms (MLS + SFrame + WebRTC)."),
-		)
-	}
-
-	buildPanel := func(catID string) fyne.CanvasObject {
-		med.StopTests()
-		switch catID {
-		case "account":
-			return buildAccountView()
-		case "audio":
-			return buildAudioView()
-		case "video":
-			return buildVideoView()
-		case "network":
-			return buildNetworkView()
-		case "about":
-			return buildAboutView()
-		default:
-			return buildAccountView()
+	previewTheme := func(name string) {
+		if a := fyne.CurrentApp(); a != nil {
+			a.Settings().SetTheme(NewAppTheme(name))
 		}
 	}
 
-	var content fyne.CanvasObject
-	if opts.Mobile {
-		body := container.NewStack()
-		var showList func()
-		showDetail := func(cat settingsCategory) {
-			backBtn := widget.NewButtonWithIcon("Settings", theme.NavigateBackIcon(), func() {
-				med.StopTests()
-				showList()
-			})
-			hdr := container.NewHBox(backBtn, widget.NewLabelWithStyle(cat.Title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
-			body.Objects = []fyne.CanvasObject{container.NewBorder(container.NewVBox(hdr, widget.NewSeparator()), nil, nil, nil, buildPanel(cat.ID))}
-			body.Refresh()
+	themeSeg := evaui.NewSegmentedControl([]string{"ORIGINAL", "MODERN", "MONO"}, evaui.RolePrimary, func(choice string) {
+		if name, ok := paletteLabelToTheme[choice]; ok {
+			pending.themeName = name
+			previewTheme(name)
+			markDirty()
 		}
-		showList = func() {
-			btns := make([]fyne.CanvasObject, 0, len(categories))
-			for _, c := range categories {
-				cat := c
-				b := widget.NewButtonWithIcon(cat.Title, cat.Icon, func() { showDetail(cat) })
-				b.Alignment = widget.ButtonAlignLeading
-				btns = append(btns, b)
-			}
-			body.Objects = []fyne.CanvasObject{container.NewVScroll(container.NewVBox(btns...))}
-			body.Refresh()
-		}
-		showList()
-		content = body
+	})
+	themeSeg.EqualWidth = true
+	if lbl, ok := themeToPaletteLabel[committedTheme]; ok {
+		themeSeg.Selected = lbl
 	} else {
-		detailHolder := container.NewStack(buildPanel("account"))
-		catList := widget.NewList(
-			func() int { return len(categories) },
-			func() fyne.CanvasObject {
-				return container.NewHBox(widget.NewIcon(theme.SettingsIcon()), widget.NewLabel("Category"))
-			},
-			func(id widget.ListItemID, obj fyne.CanvasObject) {
-				if id < 0 || id >= len(categories) {
-					return
-				}
-				box := obj.(*fyne.Container)
-				box.Objects[0].(*widget.Icon).SetResource(categories[id].Icon)
-				box.Objects[1].(*widget.Label).SetText(categories[id].Title)
-			},
-		)
-		catList.OnSelected = func(id widget.ListItemID) {
-			if id >= 0 && id < len(categories) {
-				detailHolder.Objects = []fyne.CanvasObject{buildPanel(categories[id].ID)}
-				detailHolder.Refresh()
-			}
-		}
-		catList.Select(0)
-		split := container.NewHSplit(catList, container.NewPadded(detailHolder))
-		split.Offset = 0.28
-		content = split
+		themeSeg.Selected = "ORIGINAL"
 	}
 
-	d := dialog.NewCustomConfirm("Settings", "Save", "Close", content, func(save bool) {
+	appearanceTabContent := container.NewVScroll(container.NewVBox(
+		newSettingsHeading("APPEARANCE", "Select an EVA-UI visual palette. Previews live and reverts on Cancel."),
+		newSettingsSpacer(4),
+		newFieldLegend("COLOR PALETTE"),
+		themeSeg,
+	))
+
+	// --- TAB 6: ABOUT ---
+	aboutText := formatAppAbout() + "\nZero-knowledge E2EE P2P burner rooms (MLS + SFrame + WebRTC)."
+	aboutAlert := evaui.NewAlert(evaui.AlertInfo, "COTILLA NATIVE CLIENT", aboutText)
+	copyDiagBtn := evaui.NewButton("COPY DIAGNOSTICS", evaui.RoleInformation, func() {
+		diag := fmt.Sprintf("%s\nSignaling: %s\nPalette: %s\n", formatAppAbout(), mgr.SignalingURL(), pending.themeName)
+		win.Clipboard().SetContent(diag)
+	})
+	aboutTabContent := container.NewVScroll(container.NewVBox(
+		newSettingsHeading("ABOUT", "Client build information and diagnostic snapshot."),
+		newSettingsSpacer(4),
+		aboutAlert,
+		container.NewHBox(copyDiagBtn, layout.NewSpacer()),
+	))
+
+	// --- 6 Uniform Amber Tabs ---
+	tabs := evaui.NewTabs(
+		evaui.NewTabItem("01 // NETWORK", networkTabContent),
+		evaui.NewTabItem("02 // AUDIO", audioTabContent),
+		evaui.NewTabItem("03 // VIDEO", videoTabContent),
+		evaui.NewTabItem("04 // ACCOUNT", accountTabContent),
+		evaui.NewTabItem("05 // APPEARANCE", appearanceTabContent),
+		evaui.NewTabItem("06 // ABOUT", aboutTabContent),
+	)
+	tabs.SetRole(evaui.RolePrimary)
+	tabs.Borderless = true
+	tabs.StripSurface = true
+	if opts.Mobile {
+		tabs.SetTabLocation(evaui.TabLocationTop)
+	} else {
+		tabs.SetTabLocation(evaui.TabLocationLeading)
+		tabs.BarWidth = 200
+		tabs.BarPadding = evaui.TabPadding{Top: 14, Left: 14, Bottom: 14}
+	}
+	tabs.OnSelected = func(_ *evaui.TabItem) {
 		med.StopTests()
-		if !save {
-			return
+		if testRunning {
+			testRunning = false
+			levelMeter.SetValue(0)
+			testBtn.SetText("START LOOPBACK TEST")
+			testBtn.SetRole(evaui.RoleSecondary)
 		}
-		if url := strings.TrimSpace(sigEntry.Text); url != "" && url != mgr.SignalingURL() {
-			mgr.SetSignalingURL(url)
-			if cb.OnSignalingChanged != nil {
-				cb.OnSignalingChanged(url)
-			}
+		if previewRunning {
+			previewRunning = false
+			previewBtn.SetText("START PREVIEW")
+			previewBtn.SetRole(evaui.RoleSecondary)
 		}
-		parsedSTUN, err := ParseAndValidateSTUNURLs(stunEntry.Text)
+	}
+
+	tabIndex := map[string]int{
+		"network":    0,
+		"audio":      1,
+		"video":      2,
+		"account":    3,
+		"appearance": 4,
+		"about":      5,
+	}
+	if idx, ok := tabIndex[strings.ToLower(strings.TrimSpace(opts.InitialTab))]; ok {
+		tabs.SelectIndex(idx)
+	}
+
+	// --- Commit & Rollback Logic ---
+	commitPending := func() bool {
+		parsedSTUN, err := ParseAndValidateSTUNURLs(pending.stunRaw)
 		if err != nil {
-			dialog.ShowError(err, win)
-			return
+			netErrAlert.Message = err.Error()
+			netErrAlert.Show()
+			netErrAlert.Refresh()
+			tabs.SelectIndex(0)
+			return false
 		}
-		mgr.SetSTUNURLs(parsedSTUN)
-		if cb.OnSTUNChanged != nil {
-			cb.OnSTUNChanged(parsedSTUN)
-		}
-		if newSeed := strings.TrimSpace(seedEntry.Text); newSeed != "" && newSeed != mgr.IdentitySeedHex() {
+		netErrAlert.Hide()
+
+		if newSeed := strings.TrimSpace(pending.seedHex); newSeed != "" && newSeed != mgr.IdentitySeedHex() {
 			if err := mgr.SetIdentityFromSeedHex(newSeed); err != nil {
-				dialog.ShowError(err, win)
-				return
+				ShowErrorDialog(win, err)
+				return false
 			}
 			if cb.OnIdentityChanged != nil {
 				cb.OnIdentityChanged(newSeed)
 			}
 		}
-	}, win)
-	if opts.Mobile {
-		d.Resize(fyne.NewSize(380, 560))
-	} else {
-		d.Resize(fyne.NewSize(720, 480))
+
+		if url := strings.TrimSpace(pending.signalingURL); url != "" && url != mgr.SignalingURL() {
+			mgr.SetSignalingURL(url)
+			if cb.OnSignalingChanged != nil {
+				cb.OnSignalingChanged(url)
+			}
+		}
+
+		mgr.SetSTUNURLs(parsedSTUN)
+		if cb.OnSTUNChanged != nil {
+			cb.OnSTUNChanged(parsedSTUN)
+		}
+
+		if pending.audioInID != med.AudioInputID {
+			_ = med.SetAudioInputDevice(pending.audioInID)
+			if cb.OnAudioInputChanged != nil {
+				cb.OnAudioInputChanged(pending.audioInID)
+			}
+		}
+		if pending.audioOutID != med.AudioOutID {
+			_ = med.SetAudioOutputDevice(pending.audioOutID)
+			if cb.OnAudioOutputChanged != nil {
+				cb.OnAudioOutputChanged(pending.audioOutID)
+			}
+		}
+		if pending.videoInID != med.VideoInputID {
+			_ = med.SetVideoInputDevice(pending.videoInID)
+			if cb.OnVideoInputChanged != nil {
+				cb.OnVideoInputChanged(pending.videoInID)
+			}
+		}
+		if pending.videoCfg != med.VideoCaptureConfig() {
+			_ = med.SetVideoCaptureConfig(pending.videoCfg)
+			if cb.OnVideoConfigChanged != nil {
+				cb.OnVideoConfigChanged(med.VideoCaptureConfig())
+			}
+		}
+
+		if pending.notifEnabled != opts.NotificationsEnabled {
+			opts.NotificationsEnabled = pending.notifEnabled
+			if cb.OnNotificationsChanged != nil {
+				cb.OnNotificationsChanged(pending.notifEnabled)
+			}
+		}
+		if !opts.Mobile && pending.trayEnabled != opts.TrayEnabled {
+			opts.TrayEnabled = pending.trayEnabled
+			if cb.OnTrayChanged != nil {
+				cb.OnTrayChanged(pending.trayEnabled)
+			}
+		}
+
+		if pending.themeName != committedTheme {
+			committedTheme = pending.themeName
+			if cb.OnThemeChanged != nil {
+				cb.OnThemeChanged(committedTheme)
+			}
+		}
+
+		dirty = false
+		applyBtn.Disable()
+		return true
 	}
-	d.Show()
+
+	cleanupAndRevert := func() {
+		med.StopTests()
+		if pending.themeName != committedTheme {
+			previewTheme(committedTheme)
+		}
+	}
+
+	// --- Footer Actions (DESIGN.md §4.4 + Pass 1 confirmed) ---
+	cancelBtn = evaui.NewButton("CANCEL", evaui.RoleAlert, func() {
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+
+	applyBtn = evaui.NewButton("APPLY", evaui.RolePrimary, func() {
+		if !dirty {
+			return
+		}
+		commitPending()
+	})
+	applyBtn.Disable()
+
+	saveBtn = evaui.NewSolidButton("SAVE", evaui.RolePrimary, func() {
+		if dirty {
+			if !commitPending() {
+				return
+			}
+		}
+		if dlg != nil {
+			dlg.Hide()
+		}
+	})
+
+	dlg = evaui.NewDialog("SETTINGS", evaui.RolePrimary, tabs, cancelBtn, applyBtn, saveBtn)
+	dlg.Eyebrow = "SYSTEM CONFIGURATION"
+	dlg.FlushContent = true
+	dlg.FullScreen = opts.Mobile
+	if !opts.Mobile {
+		dlg.MinWidth = 800
+		dlg.MinHeight = 620
+	}
+	dlg.OnDismiss = cleanupAndRevert
+	dlg.Show(win.Canvas())
+
+	return &SettingsHandle{
+		Dialog:    dlg,
+		Tabs:      tabs,
+		CancelBtn: cancelBtn,
+		ApplyBtn:  applyBtn,
+		SaveBtn:   saveBtn,
+		ThemeSeg:  themeSeg,
+		SigEntry:  sigEntry,
+		STUNEntry: stunEntry,
+	}
 }
 
 // ParseAndValidateSTUNURLs splits a comma-separated STUN/TURN URL string and validates schemes.
@@ -532,7 +819,7 @@ func ParseSeedBytes(raw []byte) (string, error) {
 func ShowSeedImportFilePicker(win fyne.Window, mobile bool, onImported func(seedHex string)) {
 	handleRead := func(r fyne.URIReadCloser, err error) {
 		if err != nil {
-			dialog.ShowError(err, win)
+			ShowErrorDialog(win, err)
 			return
 		}
 		if r == nil {
@@ -541,12 +828,12 @@ func ShowSeedImportFilePicker(win fyne.Window, mobile bool, onImported func(seed
 		defer r.Close()
 		raw, err := io.ReadAll(io.LimitReader(r, 4096))
 		if err != nil {
-			dialog.ShowError(err, win)
+			ShowErrorDialog(win, err)
 			return
 		}
 		seedHex, err := ParseSeedBytes(raw)
 		if err != nil {
-			dialog.ShowError(err, win)
+			ShowErrorDialog(win, err)
 			return
 		}
 		if onImported != nil {

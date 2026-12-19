@@ -7,6 +7,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -27,7 +28,19 @@ func main() {
 	pprofAddr := flag.String("pprof", "", "Optional pprof listen address (e.g. 127.0.0.1:6060)")
 	controlAddr := flag.String("control", "", "Optional HTTP control API listen address (e.g. 127.0.0.1:18090)")
 	clientName := flag.String("name", "fyne-desktop", "Client name reported by the control API")
+	inviteLink := flag.String("invite", "", "Optional invite URL (#room=... or cotilla://...) to join immediately")
 	flag.Parse()
+
+	initialInvite := strings.TrimSpace(*inviteLink)
+	if initialInvite == "" {
+		for _, arg := range flag.Args() {
+			trimmed := strings.TrimSpace(arg)
+			if strings.Contains(trimmed, "#room=") || strings.HasPrefix(trimmed, "cotilla://") {
+				initialInvite = trimmed
+				break
+			}
+		}
+	}
 
 	if *pprofAddr != "" {
 		go func() {
@@ -66,8 +79,9 @@ func main() {
 	}
 
 	shell := ui.NewAppShellWithOptions(a, win, state, mgr, med, ui.AppShellOptions{
-		ForceMobile: *mobileMode,
-		EnableTray:  *enableTray,
+		ForceMobile:       *mobileMode,
+		EnableTray:        *enableTray,
+		InitialInviteLink: initialInvite,
 	})
 
 	if *controlAddr != "" {

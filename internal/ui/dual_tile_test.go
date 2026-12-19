@@ -44,8 +44,8 @@ func TestBuildCallTileViews_SplitsCamAndScreen(t *testing.T) {
 	if views[1].PeerAddr != "screen:peer-alice" || !views[1].IsScreen || views[1].DisplayName != "Alice's Screen" || views[1].Frame != scrImg {
 		t.Fatalf("unexpected screen tile for Alice: %+v", views[1])
 	}
-	if views[1].HasAudio || views[1].IsSpeaking || formatCallMediaFlags(views[1]) != "SCR" {
-		t.Fatalf("screen tile must not inherit audio/speaking and must format as SCR, got %+v flags=%q", views[1], formatCallMediaFlags(views[1]))
+	if views[1].HasAudio || views[1].IsSpeaking || !views[1].IsScreen {
+		t.Fatalf("screen tile must not inherit audio/speaking and must have IsScreen=true, got %+v", views[1])
 	}
 	if views[2].PeerAddr != "cam:peer-bob" || views[2].IsScreen {
 		t.Fatalf("unexpected cam tile for Bob: %+v", views[2])

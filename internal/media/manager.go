@@ -57,6 +57,14 @@ type Manager struct {
 
 	videoTestActive bool
 	videoTestStop   chan struct{}
+
+	voiceRecActive bool
+	voiceRecStop   chan struct{}
+	voiceRecStart  time.Time
+	voiceRecBuf    []byte
+
+	clipPlayStop chan struct{}
+	clipPlayer   audioPlayer
 }
 
 // ErrScreenShareCancelled is returned when the user dismisses the OS screen picker.

@@ -5,8 +5,9 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
 )
 
@@ -20,13 +21,16 @@ func NewDebugWindow(app fyne.App, dbg *debuglog.Logger) fyne.Window {
 	searchEntry := widget.NewEntry()
 	searchEntry.SetPlaceHolder("Filter by protocol, port, peer, or summary...")
 
-	protoSelect := widget.NewSelect([]string{"ALL", "SIGNALING", "PACKET", "CALL", "SYSTEM"}, nil)
+	protoSelect := evaui.NewSelect([]string{"ALL", "SIGNALING", "PACKET", "CALL", "SYSTEM"}, nil)
+	protoSelect.Role = evaui.RoleInformation
 	protoSelect.Selected = "ALL"
 
-	dirSelect := widget.NewSelect([]string{"ALL", "IN", "OUT", "INTERNAL"}, nil)
+	dirSelect := evaui.NewSelect([]string{"ALL", "IN", "OUT", "INTERNAL"}, nil)
+	dirSelect.Role = evaui.RoleInformation
 	dirSelect.Selected = "ALL"
 
-	autoScroll := widget.NewCheck("Auto-scroll", nil)
+	autoScroll := evaui.NewCheckbox("AUTO-SCROLL", nil)
+	autoScroll.Role = evaui.RoleInformation
 	autoScroll.SetChecked(true)
 
 	details := widget.NewMultiLineEntry()
@@ -69,32 +73,36 @@ func NewDebugWindow(app fyne.App, dbg *debuglog.Logger) fyne.Window {
 	protoSelect.OnChanged = func(_ string) { reload() }
 	dirSelect.OnChanged = func(_ string) { reload() }
 
-	clearBtn := widget.NewButtonWithIcon("Clear", theme.DeleteIcon(), func() {
+	clearBtn := evaui.NewButton("CLEAR", evaui.RoleAlert, func() {
 		dbg.Clear()
 		details.SetText("")
 		reload()
 	})
-	copyBtn := widget.NewButtonWithIcon("Copy Details", theme.ContentCopyIcon(), func() {
+	copyBtn := evaui.NewButton("COPY DETAILS", evaui.RoleInformation, func() {
 		if details.Text != "" {
 			win.Clipboard().SetContent(details.Text)
 		}
 	})
+	copyBtn.Compact = true
 
 	dbg.AddListener(func(_ debuglog.Entry) {
 		fyne.Do(func() { reload() })
 	})
 
 	top := container.NewBorder(
-		nil, nil, nil,
+		nil, NewRule(), nil,
 		container.NewHBox(protoSelect, dirSelect, autoScroll, clearBtn),
 		searchEntry,
 	)
-	detailsPane := container.NewBorder(
-		container.NewBorder(nil, nil, widget.NewLabelWithStyle("Inspector Details", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), copyBtn),
+	detailsBody := container.NewBorder(
+		container.NewHBox(layout.NewSpacer(), copyBtn),
 		nil, nil, nil,
 		details,
 	)
-	split := container.NewVSplit(list, detailsPane)
+	detailsPanel := evaui.NewPanel("INSPECTOR DETAILS", evaui.RoleInformation, detailsBody)
+	detailsPanel.Tight = true
+
+	split := container.NewVSplit(list, detailsPanel)
 	split.Offset = 0.65
 	win.SetContent(container.NewBorder(top, nil, nil, nil, split))
 	win.SetCloseIntercept(func() {

@@ -12,8 +12,8 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
@@ -26,8 +26,8 @@ const (
 	VideoFitCover                       // Crop to fill tile while preserving aspect ratio
 )
 
-// AvatarBadge renders a deterministic colored circle with 2-letter initials
-// and an optional active-speaker halo ring.
+// AvatarBadge renders a sharp 0px-radius EVA-UI square monogram tile
+// with a crisp Mint speaking border when active.
 type AvatarBadge struct {
 	widget.BaseWidget
 	label    string
@@ -39,7 +39,7 @@ type AvatarBadge struct {
 // NewAvatarBadge creates a properly extended Fyne custom widget.
 func NewAvatarBadge(seed string, size float32) *AvatarBadge {
 	if size <= 0 {
-		size = 32
+		size = 24
 	}
 	a := &AvatarBadge{
 		seed:  seed,
@@ -50,7 +50,7 @@ func NewAvatarBadge(seed string, size float32) *AvatarBadge {
 	return a
 }
 
-// SetPeer updates the displayed peer identity and speaking halo state.
+// SetPeer updates the displayed peer identity and speaking border state.
 func (a *AvatarBadge) SetPeer(seed string, speaking bool) {
 	a.seed = seed
 	a.label = initialsFromAddr(seed)
@@ -59,26 +59,28 @@ func (a *AvatarBadge) SetPeer(seed string, speaking bool) {
 }
 
 func (a *AvatarBadge) CreateRenderer() fyne.WidgetRenderer {
-	ring := canvas.NewCircle(color.Transparent)
-	ring.StrokeWidth = 2.5
-	bg := canvas.NewCircle(peerColor(a.seed))
-	txt := canvas.NewText(a.label, color.White)
+	bg := canvas.NewRectangle(evaui.Color(nil, evaui.ColorNamePanel))
+	bg.CornerRadius = 0
+	bg.StrokeWidth = 1
+
+	txt := canvas.NewText(a.label, evaui.RoleColor(nil, evaui.RolePrimary))
 	txt.Alignment = fyne.TextAlignCenter
 	txt.TextStyle = fyne.TextStyle{Bold: true}
-	txt.TextSize = a.size * 0.38
-	return &avatarRenderer{
+	txt.TextSize = max(a.size*0.44, 10)
+
+	r := &avatarRenderer{
 		avatar: a,
-		ring:   ring,
 		bg:     bg,
 		txt:    txt,
-		objs:   []fyne.CanvasObject{ring, bg, txt},
+		objs:   []fyne.CanvasObject{bg, txt},
 	}
+	r.Refresh()
+	return r
 }
 
 type avatarRenderer struct {
 	avatar *AvatarBadge
-	ring   *canvas.Circle
-	bg     *canvas.Circle
+	bg     *canvas.Rectangle
 	txt    *canvas.Text
 	objs   []fyne.CanvasObject
 }
@@ -86,13 +88,11 @@ type avatarRenderer struct {
 func (r *avatarRenderer) Layout(sz fyne.Size) {
 	d := fyne.Min(sz.Width, sz.Height)
 	pos := fyne.NewPos((sz.Width-d)/2, (sz.Height-d)/2)
-	r.ring.Move(pos)
-	r.ring.Resize(fyne.NewSize(d, d))
-	inset := float32(3)
-	r.bg.Move(pos.Add(fyne.NewPos(inset, inset)))
-	r.bg.Resize(fyne.NewSize(d-inset*2, d-inset*2))
-	r.txt.Move(pos.Add(fyne.NewPos(0, (d-r.txt.MinSize().Height)/2)))
-	r.txt.Resize(fyne.NewSize(d, r.txt.MinSize().Height))
+	r.bg.Move(pos)
+	r.bg.Resize(fyne.NewSize(d, d))
+	tm := r.txt.MinSize()
+	r.txt.Move(pos.Add(fyne.NewPos(0, (d-tm.Height)/2)))
+	r.txt.Resize(fyne.NewSize(d, tm.Height))
 }
 
 func (r *avatarRenderer) MinSize() fyne.Size {
@@ -100,14 +100,18 @@ func (r *avatarRenderer) MinSize() fyne.Size {
 }
 
 func (r *avatarRenderer) Refresh() {
-	r.bg.FillColor = peerColor(r.avatar.seed)
+	r.bg.FillColor = evaui.Color(nil, evaui.ColorNamePanel)
 	r.txt.Text = r.avatar.label
 	if r.avatar.speaking {
-		r.ring.StrokeColor = color.NRGBA{R: 0x22, G: 0xC5, B: 0x5E, A: 0xFF}
+		mint := evaui.RoleColor(nil, evaui.RoleSecondary)
+		r.bg.StrokeColor = mint
+		r.bg.StrokeWidth = 2
+		r.txt.Color = mint
 	} else {
-		r.ring.StrokeColor = color.Transparent
+		r.bg.StrokeColor = evaui.Color(nil, evaui.ColorNameBorderSoft)
+		r.bg.StrokeWidth = 1
+		r.txt.Color = peerColor(r.avatar.seed)
 	}
-	r.ring.Refresh()
 	r.bg.Refresh()
 	r.txt.Refresh()
 }
@@ -115,8 +119,12 @@ func (r *avatarRenderer) Refresh() {
 func (r *avatarRenderer) Objects() []fyne.CanvasObject { return r.objs }
 func (r *avatarRenderer) Destroy()                     {}
 
-// CallTile renders an active call participant's video frame or avatar fallback
-// with speaking ring, Fit/Crop display mode, pinned/volume badges, and coalesced GPU frame updates.
+// CallTile renders an active call participant:
+// - Camera-off / voice-only mode uses a full-bleed evaui.Card monolith tile (Speaking=Mint,
+//   Muted=Muted, Pinned=Amber, Default=Neutral) with zero redundant bottom overlay.
+// - Video / screen-share mode renders a sharp 0px-radius frame with GPU-scaled canvas.Image
+//   and a minimal bottom-left evaui.Badge.
+// Both modes include a top-right compact ⋮ context menu button.
 type CallTile struct {
 	widget.BaseWidget
 	mu             sync.Mutex
@@ -189,7 +197,7 @@ func (t *CallTile) FitMode() VideoFitMode {
 	return t.fitMode
 }
 
-// SetPinned toggles the PINNED overlay badge.
+// SetPinned toggles the pinned highlight state.
 func (t *CallTile) SetPinned(pinned bool) {
 	t.mu.Lock()
 	if t.pinned == pinned {
@@ -201,7 +209,7 @@ func (t *CallTile) SetPinned(pinned bool) {
 	t.Refresh()
 }
 
-// SetPeerGain updates the tile's volume pill badge (shown when remote gain != 1.0).
+// SetPeerGain updates the remote peer gain indicator.
 func (t *CallTile) SetPeerGain(gain float64) {
 	t.mu.Lock()
 	if math.Abs(t.peerGain-gain) < 0.005 {
@@ -215,8 +223,34 @@ func (t *CallTile) SetPeerGain(gain float64) {
 
 // SetCallbacks wires primary tap (pin/unpin) and secondary tap / ⋮ menu handlers.
 func (t *CallTile) SetCallbacks(onTap func(), onSecondaryTap func(pos fyne.Position)) {
+	t.mu.Lock()
 	t.onTap = onTap
 	t.onSecondaryTap = onSecondaryTap
+	if t.renderer != nil && t.renderer.card != nil {
+		t.renderer.card.OnTapped = onTap
+		t.renderer.card.OnSecondaryTapped = func(ev *fyne.PointEvent) {
+			if onSecondaryTap != nil && ev != nil {
+				onSecondaryTap(ev.AbsolutePosition)
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+// CardTone returns the current evaui.CardTone for test inspection.
+func (t *CallTile) CardTone() evaui.CardTone {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, _, _, tone := t.computeCardStateLocked()
+	return tone
+}
+
+// CardBottomLabel returns the current evaui.Card BottomLabel for test inspection.
+func (t *CallTile) CardBottomLabel() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, _, bottom, _ := t.computeCardStateLocked()
+	return bottom
 }
 
 // Tapped implements fyne.Tappable.
@@ -257,13 +291,58 @@ func (t *CallTile) SetFrameAsync(frame image.Image) {
 		t.participant.Frame = *fp
 		t.renderer.img.Image = t.prepareDisplayFrame(*fp)
 		if !t.renderer.img.Visible() {
+			t.renderer.videoFrame.Show()
 			t.renderer.videoBg.Show()
 			t.renderer.img.Show()
-			t.renderer.avatar.Hide()
+			t.renderer.videoBadge.Show()
+			t.renderer.card.Hide()
 		}
 		t.renderer.img.Refresh()
 		t.mu.Unlock()
 	})
+}
+
+func (t *CallTile) computeCardStateLocked() (topLabel, centerText, bottomLabel string, tone evaui.CardTone) {
+	p := t.participant
+	name := p.DisplayName
+	if name == "" {
+		name = p.ShortAddr
+	}
+	if p.IsLocal && !strings.HasSuffix(name, "'s Screen") {
+		name += " (YOU)"
+	}
+	topLabel = strings.ToUpper(name)
+	if t.pinned {
+		topLabel = "PINNED · " + topLabel
+	}
+	if !p.IsLocal && t.peerGain > 0 && math.Abs(t.peerGain-1.0) >= 0.005 {
+		topLabel += fmt.Sprintf(" · %d%%", int(math.Round(t.peerGain*100)))
+	}
+
+	centerText = initialsFromNameOrAddr(p)
+
+	switch {
+	case p.IsSpeaking:
+		tone = evaui.CardToneSpeaking
+		if t.pinned {
+			bottomLabel = "PINNED · SPEAKING"
+		} else {
+			bottomLabel = "SPEAKING"
+		}
+	case !p.IsLocal && t.peerGain <= 0:
+		tone = evaui.CardToneMuted
+		bottomLabel = "LOCALLY MUTED"
+	case !p.HasAudio:
+		tone = evaui.CardToneMuted
+		bottomLabel = "MUTED"
+	case t.pinned:
+		tone = evaui.CardToneAmber
+		bottomLabel = "PINNED · SOUND ON"
+	default:
+		tone = evaui.CardToneDefault
+		bottomLabel = "SOUND ON"
+	}
+	return topLabel, centerText, bottomLabel, tone
 }
 
 // computeDrawnVideoPixels computes the physical pixel dimensions the image occupies
@@ -299,7 +378,7 @@ func computeDrawnVideoPixels(srcW, srcH, vpW, vpH int, fitMode VideoFitMode) (in
 }
 
 func (t *CallTile) currentViewportPixels(sz fyne.Size) (int, int) {
-	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-8), fyne.Max(0, sz.Height-34))
+	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-4), fyne.Max(0, sz.Height-4))
 	if vidSz.Width < 16 || vidSz.Height < 16 {
 		return 0, 0
 	}
@@ -345,12 +424,12 @@ func (t *CallTile) prepareDisplayFrame(src image.Image) image.Image {
 }
 
 func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
-	bg := canvas.NewRectangle(color.NRGBA{R: 0x1E, G: 0x29, B: 0x3B, A: 0xFF})
-	bg.CornerRadius = 10
-	bg.StrokeWidth = 2
+	videoFrame := canvas.NewRectangle(color.Black)
+	videoFrame.CornerRadius = 0
+	videoFrame.StrokeWidth = 1
 
 	videoBg := canvas.NewRectangle(color.Black)
-	videoBg.CornerRadius = 6
+	videoBg.CornerRadius = 0
 
 	img := canvas.NewImageFromImage(t.participant.Frame)
 	if t.fitMode == VideoFitCover {
@@ -358,30 +437,21 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 	} else {
 		img.FillMode = canvas.ImageFillContain
 	}
-	img.ScaleMode = canvas.ImageScaleFastest // GPU GL_LINEAR; eliminates CPU Catmull-Rom scaling
+	img.ScaleMode = canvas.ImageScaleFastest // GPU GL_LINEAR
 
-	avatar := NewAvatarBadge(stripTilePrefix(t.participant.PeerAddr), 56)
-	name := canvas.NewText("", color.White)
-	name.TextStyle = fyne.TextStyle{Bold: true}
-	name.TextSize = 13
+	videoBadge := evaui.NewBadge("", evaui.BadgeMonolith)
+	videoBadge.CutCorners = evaui.CornerTopRight
 
-	status := canvas.NewText("", color.NRGBA{R: 0xCB, G: 0xD5, B: 0xE1, A: 0xFF})
-	status.TextSize = 11
+	card := evaui.NewCard("", "", "SOUND ON")
+	card.OnTapped = t.onTap
+	card.OnSecondaryTapped = func(ev *fyne.PointEvent) {
+		if t.onSecondaryTap != nil && ev != nil {
+			t.onSecondaryTap(ev.AbsolutePosition)
+		}
+	}
 
-	pinBg := canvas.NewRectangle(color.NRGBA{R: 0x4F, G: 0x46, B: 0xE5, A: 0xE0})
-	pinBg.CornerRadius = 4
-	pinTxt := canvas.NewText("PINNED", color.White)
-	pinTxt.TextStyle = fyne.TextStyle{Bold: true}
-	pinTxt.TextSize = 10
-
-	volBg := canvas.NewRectangle(color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xCC})
-	volBg.CornerRadius = 4
-	volTxt := canvas.NewText("", color.NRGBA{R: 0xF8, G: 0xFA, B: 0xFC, A: 0xFF})
-	volTxt.TextStyle = fyne.TextStyle{Bold: true}
-	volTxt.TextSize = 10
-
-	var menuBtn *widget.Button
-	menuBtn = widget.NewButtonWithIcon("", theme.MoreVerticalIcon(), func() {
+	var menuBtn *evaui.Button
+	menuBtn = evaui.NewButton("⋮", evaui.RoleInformation, func() {
 		if t.onSecondaryTap == nil {
 			return
 		}
@@ -392,22 +462,17 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 		}
 		t.onSecondaryTap(pos)
 	})
-	menuBtn.Importance = widget.LowImportance
+	menuBtn.Compact = true
 
 	r := &callTileRenderer{
-		tile:    t,
-		bg:      bg,
-		videoBg: videoBg,
-		img:     img,
-		avatar:  avatar,
-		name:    name,
-		status:  status,
-		pinBg:   pinBg,
-		pinTxt:  pinTxt,
-		volBg:   volBg,
-		volTxt:  volTxt,
-		menuBtn: menuBtn,
-		objs:    []fyne.CanvasObject{bg, videoBg, img, avatar, pinBg, pinTxt, volBg, volTxt, menuBtn, name, status},
+		tile:       t,
+		videoFrame: videoFrame,
+		videoBg:    videoBg,
+		img:        img,
+		videoBadge: videoBadge,
+		card:       card,
+		menuBtn:    menuBtn,
+		objs:       []fyne.CanvasObject{card, videoFrame, videoBg, img, videoBadge, menuBtn},
 	}
 	t.mu.Lock()
 	t.renderer = r
@@ -417,19 +482,14 @@ func (t *CallTile) CreateRenderer() fyne.WidgetRenderer {
 }
 
 type callTileRenderer struct {
-	tile    *CallTile
-	bg      *canvas.Rectangle
-	videoBg *canvas.Rectangle
-	img     *canvas.Image
-	avatar  *AvatarBadge
-	name    *canvas.Text
-	status  *canvas.Text
-	pinBg   *canvas.Rectangle
-	pinTxt  *canvas.Text
-	volBg   *canvas.Rectangle
-	volTxt  *canvas.Text
-	menuBtn *widget.Button
-	objs    []fyne.CanvasObject
+	tile       *CallTile
+	videoFrame *canvas.Rectangle
+	videoBg    *canvas.Rectangle
+	img        *canvas.Image
+	videoBadge *evaui.Badge
+	card       *evaui.Card
+	menuBtn    *evaui.Button
+	objs       []fyne.CanvasObject
 }
 
 func (r *callTileRenderer) Layout(sz fyne.Size) {
@@ -440,48 +500,30 @@ func (r *callTileRenderer) Layout(sz fyne.Size) {
 
 func (r *callTileRenderer) layoutLocked(sz fyne.Size) {
 	r.tile.lastSize = sz
-	r.bg.Move(fyne.NewPos(0, 0))
-	r.bg.Resize(sz)
 
-	vidPos := fyne.NewPos(4, 4)
-	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-8), fyne.Max(0, sz.Height-34))
+	r.card.Move(fyne.NewPos(0, 0))
+	r.card.Resize(sz)
+
+	r.videoFrame.Move(fyne.NewPos(0, 0))
+	r.videoFrame.Resize(sz)
+
+	inset := float32(2)
+	vidPos := fyne.NewPos(inset, inset)
+	vidSz := fyne.NewSize(fyne.Max(0, sz.Width-inset*2), fyne.Max(0, sz.Height-inset*2))
 	r.videoBg.Move(vidPos)
 	r.videoBg.Resize(vidSz)
 	r.img.Move(vidPos)
 	r.img.Resize(vidSz)
 
-	avSz := r.avatar.MinSize()
-	r.avatar.Move(fyne.NewPos((sz.Width-avSz.Width)/2, (sz.Height-30-avSz.Height)/2))
-	r.avatar.Resize(avSz)
+	// Minimal bottom-left badge on live video/screen feeds.
+	bm := r.videoBadge.MinSize()
+	r.videoBadge.Move(fyne.NewPos(6, fyne.Max(6, sz.Height-bm.Height-6)))
+	r.videoBadge.Resize(bm)
 
-	// Top-left badges: PINNED and volume override pill.
-	bx := float32(10)
-	by := float32(10)
-	if r.tile.pinned {
-		ts := r.pinTxt.MinSize()
-		pw := ts.Width + 10
-		ph := ts.Height + 4
-		r.pinBg.Move(fyne.NewPos(bx, by))
-		r.pinBg.Resize(fyne.NewSize(pw, ph))
-		r.pinTxt.Move(fyne.NewPos(bx+5, by+2))
-		bx += pw + 6
-	}
-	if !r.tile.participant.IsLocal && math.Abs(r.tile.peerGain-1.0) >= 0.005 {
-		ts := r.volTxt.MinSize()
-		vw := ts.Width + 10
-		vh := ts.Height + 4
-		r.volBg.Move(fyne.NewPos(bx, by))
-		r.volBg.Resize(fyne.NewSize(vw, vh))
-		r.volTxt.Move(fyne.NewPos(bx+5, by+2))
-	}
-
-	// Top-right discreet context menu button.
-	btnSz := fyne.NewSize(26, 26)
-	r.menuBtn.Move(fyne.NewPos(fyne.Max(4, sz.Width-btnSz.Width-8), 8))
+	// Top-right compact ⋮ options button in both monolith and video modes.
+	btnSz := fyne.NewSize(28, 28)
+	r.menuBtn.Move(fyne.NewPos(fyne.Max(4, sz.Width-btnSz.Width-6), 6))
 	r.menuBtn.Resize(btnSz)
-
-	r.name.Move(fyne.NewPos(10, sz.Height-26))
-	r.status.Move(fyne.NewPos(sz.Width-r.status.MinSize().Width-10, sz.Height-24))
 
 	// Re-sharpen paused/static video when pane size changes significantly.
 	if r.tile.sourceFrame != nil && (r.tile.participant.HasVideo || r.tile.participant.IsScreen) {
@@ -518,20 +560,6 @@ func (r *callTileRenderer) Refresh() {
 	r.tile.mu.Lock()
 	defer r.tile.mu.Unlock()
 	p := r.tile.participant
-	if p.IsSpeaking {
-		r.bg.StrokeColor = theme.Color(theme.ColorNameSuccess)
-	} else {
-		r.bg.StrokeColor = color.NRGBA{R: 0x33, G: 0x41, B: 0x55, A: 0xFF}
-	}
-	label := p.DisplayName
-	if label == "" {
-		label = p.ShortAddr
-	}
-	if p.IsLocal && !strings.HasSuffix(label, "'s Screen") {
-		label += " (You)"
-	}
-	r.name.Text = label
-	r.status.Text = formatCallMediaFlags(p)
 
 	if r.tile.fitMode == VideoFitCover {
 		r.img.FillMode = canvas.ImageFillCover
@@ -540,52 +568,67 @@ func (r *callTileRenderer) Refresh() {
 	}
 	r.img.ScaleMode = canvas.ImageScaleFastest
 
-	if (p.HasVideo || p.IsScreen) && p.Frame != nil {
+	hasLiveFrame := (p.HasVideo || p.IsScreen) && p.Frame != nil
+	if hasLiveFrame {
 		r.tile.sourceFrame = p.Frame
 		r.img.Image = r.tile.prepareDisplayFrame(p.Frame)
+		r.card.Hide()
+		r.videoFrame.Show()
 		r.videoBg.Show()
 		r.img.Show()
-		r.avatar.Hide()
+		r.videoBadge.Show()
+
+		// Frame border: 2px Amber when pinned, 1px neutral default (speaking is indicated on the badge/card text).
+		if r.tile.pinned {
+			r.videoFrame.StrokeColor = evaui.RoleColor(nil, evaui.RolePrimary)
+			r.videoFrame.StrokeWidth = 2
+		} else {
+			r.videoFrame.StrokeColor = evaui.Color(nil, evaui.ColorNameBorderSoft)
+			r.videoFrame.StrokeWidth = 1
+		}
+		switch {
+		case p.IsSpeaking:
+			r.videoBadge.SetVariant(evaui.BadgeMint)
+		case r.tile.pinned:
+			r.videoBadge.SetVariant(evaui.BadgeAmber)
+		default:
+			r.videoBadge.SetVariant(evaui.BadgeMonolith)
+		}
+
+		label := p.DisplayName
+		if label == "" {
+			label = p.ShortAddr
+		}
+		if p.IsLocal && !strings.HasSuffix(label, "'s Screen") {
+			label += " (YOU)"
+		}
+		tag := "CAM"
+		if p.IsScreen {
+			tag = "SCR"
+		}
+		badgeText := fmt.Sprintf("%s · %s", strings.ToUpper(label), tag)
+		if r.tile.pinned {
+			badgeText = "PIN · " + badgeText
+		}
+		r.videoBadge.SetText(badgeText)
+		r.videoFrame.Refresh()
 		r.img.Refresh()
 	} else {
 		r.tile.sourceFrame = nil
 		r.tile.lastDrawW, r.tile.lastDrawH = 0, 0
 		r.img.Image = nil
+		r.videoFrame.Hide()
 		r.videoBg.Hide()
 		r.img.Hide()
-		r.avatar.SetPeer(stripTilePrefix(p.PeerAddr), p.IsSpeaking)
-		r.avatar.Show()
-	}
+		r.videoBadge.Hide()
 
-	if r.tile.pinned {
-		r.pinBg.Show()
-		r.pinTxt.Show()
-	} else {
-		r.pinBg.Hide()
-		r.pinTxt.Hide()
-	}
-
-	if !p.IsLocal && math.Abs(r.tile.peerGain-1.0) >= 0.005 {
-		if r.tile.peerGain <= 0 {
-			r.volTxt.Text = "MUTED"
-			r.volBg.FillColor = color.NRGBA{R: 0xDC, G: 0x26, B: 0x26, A: 0xE0}
-		} else {
-			r.volTxt.Text = fmt.Sprintf("%d%%", int(math.Round(r.tile.peerGain*100)))
-			r.volBg.FillColor = color.NRGBA{R: 0x0F, G: 0x17, B: 0x2A, A: 0xCC}
-		}
-		r.volBg.Show()
-		r.volTxt.Show()
-		r.volBg.Refresh()
-		r.volTxt.Refresh()
-	} else {
-		r.volBg.Hide()
-		r.volTxt.Hide()
+		topLabel, centerText, bottomLabel, tone := r.tile.computeCardStateLocked()
+		r.card.SetTone(tone)
+		r.card.SetLabels(topLabel, centerText, bottomLabel)
+		r.card.Show()
 	}
 
 	r.layoutLocked(r.tile.Size())
-	r.bg.Refresh()
-	r.name.Refresh()
-	r.status.Refresh()
 }
 
 func (r *callTileRenderer) Objects() []fyne.CanvasObject { return r.objs }
@@ -599,20 +642,27 @@ func (r *callTileRenderer) Destroy() {
 	}
 }
 
-func formatCallMediaFlags(p store.CallParticipant) string {
-	if p.IsScreen {
-		return "SCR"
+func initialsFromNameOrAddr(p store.CallParticipant) string {
+	name := strings.TrimSpace(p.DisplayName)
+	name = strings.TrimSuffix(name, "'s Screen")
+	if name != "" {
+		parts := strings.Fields(name)
+		if len(parts) >= 2 {
+			r1 := []rune(parts[0])
+			r2 := []rune(parts[1])
+			if len(r1) > 0 && len(r2) > 0 {
+				return strings.ToUpper(string(r1[0]) + string(r2[0]))
+			}
+		}
+		runes := []rune(name)
+		if len(runes) >= 2 {
+			return strings.ToUpper(string(runes[:2]))
+		}
+		if len(runes) == 1 {
+			return strings.ToUpper(string(runes[0]))
+		}
 	}
-	var flags []string
-	if p.HasAudio {
-		flags = append(flags, "MIC")
-	} else {
-		flags = append(flags, "MUTE")
-	}
-	if p.HasVideo {
-		flags = append(flags, "CAM")
-	}
-	return strings.Join(flags, " · ")
+	return initialsFromAddr(stripTilePrefix(p.PeerAddr))
 }
 
 func initialsFromAddr(addr string) string {
@@ -626,12 +676,11 @@ func initialsFromAddr(addr string) string {
 }
 
 var peerPalette = []color.NRGBA{
-	{R: 0x63, G: 0x66, B: 0xF1, A: 0xFF},
-	{R: 0x0E, G: 0xA5, B: 0xE9, A: 0xFF},
-	{R: 0x10, G: 0xB9, B: 0x81, A: 0xFF},
-	{R: 0xF5, G: 0x9E, B: 0x0B, A: 0xFF},
-	{R: 0xEC, G: 0x48, B: 0x99, A: 0xFF},
-	{R: 0x8B, G: 0x5C, B: 0xF6, A: 0xFF},
+	{R: 0xf0, G: 0x87, B: 0x24, A: 0xff}, // Amber
+	{R: 0x5e, G: 0xe3, B: 0x9b, A: 0xff}, // Mint
+	{R: 0x4c, G: 0x96, B: 0xff, A: 0xff}, // Blue
+	{R: 0xd5, G: 0xb4, B: 0x65, A: 0xff}, // Gold
+	{R: 0xf4, G: 0xe8, B: 0xdc, A: 0xff}, // Cream
 }
 
 func peerColor(seed string) color.Color {

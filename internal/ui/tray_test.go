@@ -5,7 +5,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
-	"fyne.io/fyne/v2/widget"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
 	"github.com/datf/p2p-chat-native-client/internal/media"
 	"github.com/datf/p2p-chat-native-client/internal/session"
@@ -139,8 +139,8 @@ func newTrayTestEnv(t *testing.T, enableTrayFlag bool, preseedPref *bool) *trayT
 	return env
 }
 
-// toggleTrayInSettings opens the Settings dialog, navigates to Network & Appearance,
-// finds the System Tray checkbox, and sets it to wantChecked.
+// toggleTrayInSettings opens the Settings dialog (on NETWORK tab),
+// finds the System Tray EVA-UI Switch, sets it to wantChecked, and clicks SAVE.
 func toggleTrayInSettings(t *testing.T, env *trayTestEnv, wantChecked bool) {
 	t.Helper()
 	test.Tap(env.shell.Welcome.SettingsBtn)
@@ -151,34 +151,33 @@ func toggleTrayInSettings(t *testing.T, env *trayTestEnv, wantChecked bool) {
 	}
 	dlgRoot := overlays[len(overlays)-1]
 
-	// Select "Network & Appearance" (index 3) in the Settings category list.
-	var catList *widget.List
+	var traySwitch *evaui.Switch
+	var saveBtn *evaui.Button
 	walkCanvasObjects(t, dlgRoot, func(o fyne.CanvasObject) {
-		if l, ok := o.(*widget.List); ok && catList == nil {
-			catList = l
+		switch w := o.(type) {
+		case *evaui.Switch:
+			if w.Label == "KEEP RUNNING IN SYSTEM TRAY ON CLOSE" {
+				traySwitch = w
+			}
+		case *evaui.Button:
+			if w.Label == "SAVE" {
+				saveBtn = w
+			}
 		}
 	})
-	if catList == nil {
-		t.Fatal("expected category widget.List in Settings dialog")
+	if traySwitch == nil {
+		t.Fatal("expected System Tray evaui.Switch in NETWORK settings")
 	}
-	catList.Select(3)
-
-	// Find the System Tray checkbox and toggle it via test.Tap if needed.
-	var trayCheck *widget.Check
-	walkCanvasObjects(t, dlgRoot, func(o fyne.CanvasObject) {
-		if chk, ok := o.(*widget.Check); ok && chk.Text == "Keep running in system tray when closing window" {
-			trayCheck = chk
-		}
-	})
-	if trayCheck == nil {
-		t.Fatal("expected System Tray checkbox in Network & Appearance settings")
+	if traySwitch.Checked != wantChecked {
+		test.Tap(traySwitch)
 	}
-	if trayCheck.Checked != wantChecked {
-		test.Tap(trayCheck)
+	if traySwitch.Checked != wantChecked {
+		t.Fatalf("traySwitch.Checked = %v, want %v", traySwitch.Checked, wantChecked)
 	}
-	if trayCheck.Checked != wantChecked {
-		t.Fatalf("trayCheck.Checked = %v, want %v", trayCheck.Checked, wantChecked)
+	if saveBtn == nil {
+		t.Fatal("expected SAVE evaui.Button in Settings footer")
 	}
+	test.Tap(saveBtn)
 }
 
 func walkCanvasObjects(t *testing.T, root fyne.CanvasObject, visit func(fyne.CanvasObject)) {

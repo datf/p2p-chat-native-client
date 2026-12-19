@@ -14,7 +14,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
-	"fyne.io/fyne/v2/theme"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/p2p-chat-native-client/internal/debuglog"
 	"github.com/datf/p2p-chat-native-client/internal/media"
@@ -50,7 +49,7 @@ type CapturedFrame struct {
 func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 	app := test.NewApp()
 	defer app.Quit()
-	app.Settings().SetTheme(ui.NewCotillaTheme(theme.VariantDark))
+	app.Settings().SetTheme(ui.NewAppTheme(ui.ThemeEVAOriginal))
 
 	tmpVaultDir, err := os.MkdirTemp("", "cotilla-demogen-vault-*")
 	if err != nil {
@@ -81,7 +80,7 @@ func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 	mgr.SetAccountManager(acctMgr)
 
 	shell := ui.NewAppShell(app, win, st, mgr, med)
-	app.Settings().SetTheme(ui.NewCotillaTheme(theme.VariantDark))
+	app.Settings().SetTheme(ui.NewAppTheme(ui.ThemeEVAOriginal))
 	win.Resize(fyne.NewSize(viewportW, viewportH))
 	settleUI()
 
@@ -213,7 +212,7 @@ func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 	defer mgrB.Close()
 
 	shellB := ui.NewAppShell(app, winB, stB, mgrB, medB)
-	app.Settings().SetTheme(ui.NewCotillaTheme(theme.VariantDark))
+	app.Settings().SetTheme(ui.NewAppTheme(ui.ThemeEVAOriginal))
 	winB.Resize(fyne.NewSize(viewportW, viewportH))
 	fyne.DoAndWait(func() {
 		shellB.Welcome.JoinEntry.SetText(inviteLink)
@@ -247,21 +246,21 @@ func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 	now := time.Now()
 
 	st.UpsertPeer(store.PeerInfo{
-		Address:   bobAddr,
-		ShortAddr: store.ShortAddr(bobAddr),
-		IsDirect:  true,
-		InCall:    true,
-		HasAudio:  true,
-		HasVideo:  true,
-	})
-	st.UpsertPeer(store.PeerInfo{
-		Address:    charlieAddr,
-		ShortAddr:  store.ShortAddr(charlieAddr),
+		Address:    bobAddr,
+		ShortAddr:  store.ShortAddr(bobAddr),
 		IsDirect:   true,
 		InCall:     true,
 		HasAudio:   true,
-		HasVideo:   true,
+		HasVideo:   false,
 		IsSpeaking: true,
+	})
+	st.UpsertPeer(store.PeerInfo{
+		Address:   charlieAddr,
+		ShortAddr: store.ShortAddr(charlieAddr),
+		IsDirect:  true,
+		InCall:    true,
+		HasAudio:  true,
+		HasVideo:  false,
 	})
 	_ = st.ActiveEpoch.Set(3)
 	_ = st.PeerCount.Set(3)
@@ -311,7 +310,7 @@ func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 		Timestamp:   now.Add(-30 * time.Second),
 	})
 
-	// Activate SFrame E2EE call stage with 3 synthetic portrait video tiles.
+	// Activate SFrame E2EE call stage: 1 local camera feed + 2 camera-off card tiles (one speaking).
 	_ = st.CallJoined.Set(true)
 	_ = st.CallEpoch.Set(3)
 	_ = st.CallDuration.Set("01:42")
@@ -329,16 +328,14 @@ func captureDemoScenes(shotsDir string) ([]CapturedFrame, error) {
 		PeerAddr:   bobAddr,
 		ShortAddr:  store.ShortAddr(bobAddr),
 		HasAudio:   true,
-		HasVideo:   true,
+		HasVideo:   false,
 		IsSpeaking: true,
-		Frame:      renderSyntheticCameraFrame(store.ShortAddr(bobAddr), color.NRGBA{R: 0x1E, G: 0x1B, B: 0x4B, A: 0xFF}, color.NRGBA{R: 0x81, G: 0x8C, B: 0xF8, A: 0xFF}, true),
 	})
 	st.UpsertCallParticipant(store.CallParticipant{
 		PeerAddr:  charlieAddr,
 		ShortAddr: store.ShortAddr(charlieAddr),
 		HasAudio:  true,
-		HasVideo:  true,
-		Frame:     renderSyntheticCameraFrame(store.ShortAddr(charlieAddr), color.NRGBA{R: 0x2B, G: 0x1E, B: 0x3A, A: 0xFF}, color.NRGBA{R: 0xF4, G: 0x72, B: 0xB6, A: 0xFF}, false),
+		HasVideo:  false,
 	})
 	fyne.DoAndWait(func() {
 		shell.MediaStage.SetLayoutMode(ui.CallLayoutGrid)

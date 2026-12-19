@@ -16,6 +16,8 @@ github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufw
 github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/datf/cotilla-protocol v0.0.18 h1:qs8ChvQfWjE5MMPhHDcgZFKXk19/PZZvvsRW1n+C58w=
 github.com/datf/cotilla-protocol v0.0.18/go.mod h1:Wjmj4wJl447+Dp9Px4iFwX+QPpTYctPczS1TZXoFdmc=
+github.com/datf/fyne-evaui v0.0.0-20261219112922-974d485dc583 h1:LCjWruaTXUjNR1kFCFT+ZvH+OQtsb6W7C4322Qknwbc=
+github.com/datf/fyne-evaui v0.0.0-20261219112922-974d485dc583/go.mod h1:5KrqtqNbkdSdJOhgK8BgLZp1aml9W5GohUsmH5zbi0A=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
 github.com/fsnotify/fsnotify v1.9.0/go.mod h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=
 github.com/fyne-io/gl-js v0.2.1-0.20261121122654-840fe93a293a h1:uruotqSpCeKY0Ylfx0cci56t3dvpEB0hdvJqBL6HW2Y=

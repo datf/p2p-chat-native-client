@@ -16,5 +16,9 @@ p2p-chat-native-client-headless
 *.jks
 /vendor/
 
+# Local Go workspace overrides (e.g. local ../fyne-evaui development)
+go.work
+go.work.sum
+
 # Demo intermediates (only self-contained docs/demo.svg is tracked)
 docs/screenshots/

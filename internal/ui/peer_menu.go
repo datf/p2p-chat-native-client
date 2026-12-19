@@ -3,12 +3,13 @@ package ui
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	evaui "github.com/datf/fyne-evaui"
 	"github.com/datf/p2p-chat-native-client/internal/store"
 )
 
@@ -38,8 +39,8 @@ type PeerContextMenuCallbacks struct {
 	OnEvictPeer   func(peer store.PeerInfo)
 }
 
-// ShowPeerContextPopUp renders a rich interactive popup with per-peer 0–200% volume slider,
-// Pin/Unpin, Fit/Crop video display toggle, and discreet room management actions.
+// ShowPeerContextPopUp renders a sharp EVA-UI interactive popup with per-peer 0–200% volume slider,
+// Pin/Unpin, Fit/Crop segmented video display toggle, and discreet room management actions.
 func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContextMenuTarget, cb PeerContextMenuCallbacks) *widget.PopUp {
 	if win == nil || win.Canvas() == nil {
 		return nil
@@ -49,16 +50,14 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 		title = store.ShortAddr(target.PeerAddr)
 	}
 	if target.IsLocal {
-		title += " (You)"
+		title += " (YOU)"
 	}
 
-	items := []fyne.CanvasObject{
-		widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-	}
+	var items []fyne.CanvasObject
 	if target.Subtitle != "" {
-		sub := widget.NewLabel(target.Subtitle)
-		sub.TextStyle = fyne.TextStyle{Italic: true}
-		items = append(items, sub)
+		sub := evaui.NewBadge(strings.ToUpper(target.Subtitle), evaui.BadgeMonolith)
+		sub.CutCorners = evaui.CornerTopRight
+		items = append(items, container.NewHBox(sub, layout.NewSpacer()))
 	}
 
 	var pop *widget.PopUp
@@ -78,7 +77,7 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 		pctLbl := widget.NewLabel(formatVolumePercent(pct))
 		pctLbl.TextStyle = fyne.TextStyle{Bold: true}
 
-		var muteBtn *widget.Button
+		var muteBtn *evaui.Button
 		slider := widget.NewSlider(0, 200)
 		slider.Step = 1
 		slider.Value = pct
@@ -87,9 +86,13 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 			pctLbl.SetText(formatVolumePercent(val))
 			if muteBtn != nil {
 				if val <= 0 {
-					muteBtn.SetIcon(theme.VolumeMuteIcon())
+					muteBtn.SetText("UNMUTE")
+					muteBtn.SetRole(evaui.RoleAlert)
+					muteBtn.SetSolid(true)
 				} else {
-					muteBtn.SetIcon(theme.VolumeUpIcon())
+					muteBtn.SetText("MUTE")
+					muteBtn.SetRole(evaui.RoleSecondary)
+					muteBtn.SetSolid(false)
 				}
 			}
 		}
@@ -103,11 +106,7 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 			cb.OnSetPeerGain(target.PeerAddr, val/100.0)
 		}
 
-		muteIcon := theme.VolumeUpIcon()
-		if pct <= 0 {
-			muteIcon = theme.VolumeMuteIcon()
-		}
-		muteBtn = widget.NewButtonWithIcon("", muteIcon, func() {
+		muteBtn = evaui.NewButton("MUTE", evaui.RoleSecondary, func() {
 			var nextGain float64
 			if cb.OnToggleMute != nil {
 				nextGain = cb.OnToggleMute(target.PeerAddr)
@@ -124,9 +123,10 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 			updating = false
 			syncVolUI(nextPct)
 		})
-		muteBtn.Importance = widget.LowImportance
+		muteBtn.Compact = true
+		syncVolUI(pct)
 
-		resetBtn := widget.NewButton("100%", func() {
+		resetBtn := evaui.NewButton("100%", evaui.RoleInformation, func() {
 			if cb.OnResetGain != nil {
 				cb.OnResetGain(target.PeerAddr)
 			} else {
@@ -137,11 +137,13 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 			updating = false
 			syncVolUI(100)
 		})
-		resetBtn.Importance = widget.LowImportance
+		resetBtn.Compact = true
 
+		if len(items) > 0 {
+			items = append(items, NewRule())
+		}
 		items = append(items,
-			widget.NewSeparator(),
-			container.NewHBox(widget.NewLabel("Volume"), layout.NewSpacer(), pctLbl),
+			container.NewHBox(widget.NewLabelWithStyle("VOLUME", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), layout.NewSpacer(), pctLbl),
 			container.NewBorder(nil, nil, muteBtn, resetBtn, slider),
 		)
 	}
@@ -149,45 +151,38 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 	// Call tile actions: Pin/Unpin and Fit/Crop.
 	if target.InCallTile {
 		if cb.OnTogglePin != nil {
-			pinLabel := "Pin to Stage"
+			pinLabel := "PIN TO STAGE"
 			if target.IsPinned {
-				pinLabel = "Unpin from Stage"
+				pinLabel = "UNPIN"
 			}
-			pinBtn := widget.NewButtonWithIcon(pinLabel, theme.ViewFullScreenIcon(), func() {
+			pinBtn := evaui.NewButton(pinLabel, evaui.RolePrimary, func() {
 				cb.OnTogglePin(target.PeerAddr)
 				dismiss()
 			})
-			pinBtn.Alignment = widget.ButtonAlignLeading
-			items = append(items, widget.NewSeparator(), pinBtn)
+			if len(items) > 0 {
+				items = append(items, NewRule())
+			}
+			items = append(items, pinBtn)
 		}
 
 		if target.HasVideo && cb.OnSetFitMode != nil {
-			fitBtn := widget.NewButton("Fit to Screen", nil)
-			cropBtn := widget.NewButton("Crop to Fill", nil)
-			updateFitButtons := func(mode VideoFitMode) {
-				if mode == VideoFitCover {
-					fitBtn.Importance = widget.LowImportance
-					cropBtn.Importance = widget.HighImportance
+			fitSeg := evaui.NewSegmentedControl([]string{"FIT", "CROP"}, evaui.RoleInformation, func(val string) {
+				if val == "CROP" {
+					cb.OnSetFitMode(target.PeerAddr, VideoFitCover)
 				} else {
-					fitBtn.Importance = widget.HighImportance
-					cropBtn.Importance = widget.LowImportance
+					cb.OnSetFitMode(target.PeerAddr, VideoFitContain)
 				}
-				fitBtn.Refresh()
-				cropBtn.Refresh()
+			})
+			fitSeg.EqualWidth = true
+			if target.FitMode == VideoFitCover {
+				fitSeg.Selected = "CROP"
+			} else {
+				fitSeg.Selected = "FIT"
 			}
-			fitBtn.OnTapped = func() {
-				cb.OnSetFitMode(target.PeerAddr, VideoFitContain)
-				updateFitButtons(VideoFitContain)
-			}
-			cropBtn.OnTapped = func() {
-				cb.OnSetFitMode(target.PeerAddr, VideoFitCover)
-				updateFitButtons(VideoFitCover)
-			}
-			updateFitButtons(target.FitMode)
 			items = append(items,
-				widget.NewSeparator(),
-				widget.NewLabel("Video Display"),
-				container.NewGridWithColumns(2, fitBtn, cropBtn),
+				NewRule(),
+				widget.NewLabelWithStyle("VIDEO DISPLAY", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				fitSeg,
 			)
 		}
 	}
@@ -196,41 +191,40 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 	if !target.IsLocal && target.PeerInfo != nil {
 		peerCopy := *target.PeerInfo
 		hasRoomActions := cb.OnStartDM != nil || cb.OnPeerDetails != nil || cb.OnEvictPeer != nil
-		if hasRoomActions {
-			items = append(items, widget.NewSeparator())
+		if hasRoomActions && len(items) > 0 {
+			items = append(items, NewRule())
 		}
 		if cb.OnStartDM != nil {
-			dmBtn := widget.NewButtonWithIcon("Direct Message", theme.MailComposeIcon(), func() {
+			items = append(items, evaui.NewButton("DIRECT MESSAGE", evaui.RolePrimary, func() {
 				dismiss()
 				cb.OnStartDM(peerCopy.Address)
-			})
-			dmBtn.Alignment = widget.ButtonAlignLeading
-			items = append(items, dmBtn)
+			}))
 		}
 		if cb.OnPeerDetails != nil {
-			detBtn := widget.NewButtonWithIcon("Peer Details", theme.InfoIcon(), func() {
+			items = append(items, evaui.NewButton("PEER DETAILS", evaui.RoleInformation, func() {
 				dismiss()
 				cb.OnPeerDetails(peerCopy)
-			})
-			detBtn.Alignment = widget.ButtonAlignLeading
-			items = append(items, detBtn)
+			}))
 		}
 		if cb.OnEvictPeer != nil {
-			evictBtn := widget.NewButtonWithIcon("Evict Member", theme.DeleteIcon(), func() {
+			items = append(items, NewRule(), evaui.NewSolidButton("EVICT MEMBER", evaui.RoleAlert, func() {
 				dismiss()
 				cb.OnEvictPeer(peerCopy)
-			})
-			evictBtn.Alignment = widget.ButtonAlignLeading
-			evictBtn.Importance = widget.DangerImportance
-			items = append(items, widget.NewSeparator(), evictBtn)
+			}))
 		}
 	}
 
-	content := container.NewPadded(container.NewVBox(items...))
-	pop = widget.NewPopUp(content, win.Canvas())
+	panelRole := evaui.RoleInformation
+	if target.InCallTile {
+		panelRole = evaui.RoleSecondary
+	}
+	panel := evaui.NewPanel(strings.ToUpper(title), panelRole, container.NewVBox(items...))
+	panel.Tight = true
+
+	pop = widget.NewPopUp(panel, win.Canvas())
 	popSz := pop.MinSize()
-	if popSz.Width < 240 {
-		popSz.Width = 240
+	if popSz.Width < 252 {
+		popSz.Width = 252
 	}
 	pop.Resize(popSz)
 
@@ -256,7 +250,7 @@ func ShowPeerContextPopUp(win fyne.Window, pos fyne.Position, target PeerContext
 func formatVolumePercent(pct float64) string {
 	p := int(math.Round(pct))
 	if p <= 0 {
-		return "Muted"
+		return "MUTED"
 	}
 	return fmt.Sprintf("%d%%", p)
 }
