@@ -14,8 +14,8 @@ github.com/clipperhouse/uax29/v2 v2.2.0 h1:ChwIKnQN3kcZteTXMgb1wztSgaU+ZemkgWdoh
 github.com/clipperhouse/uax29/v2 v2.2.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
 github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
-github.com/datf/cotilla-protocol v0.0.19 h1:kHYmXB2gqBfz8/PTwkgzf2GKZoDdupbzwnSFUqjxTR8=
-github.com/datf/cotilla-protocol v0.0.19/go.mod h1:8YCUeuWU2B+qPoHdnw6AypmjBM+vngG+1udi2bxcNEw=
+github.com/datf/cotilla-protocol v0.0.20 h1:P4MsS0dHQn08sbsXRE5b+UeFNHGchqK1x7Aj9Q4xako=
+github.com/datf/cotilla-protocol v0.0.20/go.mod h1:8YCUeuWU2B+qPoHdnw6AypmjBM+vngG+1udi2bxcNEw=
 github.com/datf/fyne-evaui v0.0.0-20261219112922-974d485dc583 h1:LCjWruaTXUjNR1kFCFT+ZvH+OQtsb6W7C4322Qknwbc=
 github.com/datf/fyne-evaui v0.0.0-20261219112922-974d485dc583/go.mod h1:5KrqtqNbkdSdJOhgK8BgLZp1aml9W5GohUsmH5zbi0A=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=

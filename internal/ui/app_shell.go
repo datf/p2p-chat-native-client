@@ -939,6 +939,8 @@ func (s *AppShell) bindState() {
 		evicted, _ := s.State.IsEvicted.Get()
 		active, _ := s.State.ActiveSessionID.Get()
 		fyne.Do(func() {
+			s.uiMu.Lock()
+			defer s.uiMu.Unlock()
 			// Lock out ONLY the group room ("main"); isolated 1:1 DMs remain unlocked.
 			s.ChatFeed.SetEvictedLockout(evicted && active == "main")
 			s.ChatFeed.SetAttachEnabled(active == "main" && !evicted)
@@ -950,11 +952,17 @@ func (s *AppShell) bindState() {
 	s.State.IsEvicted.AddListener(refreshLockout)
 	s.State.ActiveSessionID.AddListener(refreshLockout)
 	s.State.IsCreator.AddListener(binding.NewDataListener(func() {
-		fyne.Do(s.refreshRoomFlags)
+		fyne.Do(func() {
+			s.uiMu.Lock()
+			defer s.uiMu.Unlock()
+			s.refreshRoomFlags()
+		})
 	}))
 
 	refreshCall := binding.NewDataListener(func() {
 		fyne.Do(func() {
+			s.uiMu.Lock()
+			defer s.uiMu.Unlock()
 			joined, _ := s.State.CallJoined.Get()
 			if !joined {
 				s.mobileCallFocused = false
